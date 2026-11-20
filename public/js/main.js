@@ -1429,7 +1429,7 @@ function metricsTableLoadingRow(doneStates, totalStates) {
                             <div class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></div>
                             <span>Loading state metrics (${doneStates} / ${totalStates})...</span>
                         </div>
-                        <small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs intensive OSRM drive-time calculations for every state.</small>
+                        <small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>
                     </div>
                 </td>
             </tr>`;
