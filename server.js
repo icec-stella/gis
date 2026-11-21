@@ -419,13 +419,50 @@ const US_METRICS_STATE_CONCURRENCY = Math.min(
  * continental markets see all LINAC anchors except AK/HI/PR; isolated markets see only in-state LINACs.
  * Inventory totals (stores / LINAC centers / LINAC counts) remain state-scoped in the caller.
  */
+/**
+ * Reachability strategies for computeMetricsForStateAbbrev. Each answers, for a list of stores,
+ * "is any destination within thresholdSeconds?" — live by querying OSRM, or from the precomputed
+ * per-store minimum drive times in drive-time-snapshot.json. Both give identical answers for the
+ * same data: a store has some destination ≤ T exactly when its minimum non-null duration is ≤ T.
+ */
+const liveOsrmReachability = {
+    source: 'live',
+    async anyWithin(stores, destinations, thresholdSeconds) {
+        const matrix = await getDriveTimes(stores, destinations);
+        return stores.map((_, i) => {
+            const row = matrix[i];
+            return Array.isArray(row) && row.some((seconds) => seconds != null && seconds <= thresholdSeconds);
+        });
+    }
+};
+
+function snapshotReachability(snapshot) {
+    const lookup = (stores, field) =>
+        stores.map((w) => {
+            const entry = snapshot.stores[snapshotStoreKey(w)];
+            if (!entry || !(field in entry)) {
+                throw new Error(`Drive-time snapshot has no ${field} for ${w.state} ${w.name || ''} — rebuild it`);
+            }
+            return entry[field];
+        });
+    return {
+        source: 'snapshot',
+        async anyWithin(stores, destinations, thresholdSeconds, kind) {
+            if (destinations.length === 0) return stores.map(() => false);
+            const mins = lookup(stores, kind === 'hospital' ? 'h' : 'l');
+            return mins.map((s) => s != null && s <= thresholdSeconds);
+        }
+    };
+}
+
 async function computeMetricsForStateAbbrev(
     stateAbbr,
     walmartLocations,
     linacLocations,
     hospitalLocations,
     driveTimeThresholdSeconds,
-    AVG_DRIVE_MPH
+    AVG_DRIVE_MPH,
+    reach = liveOsrmReachability
 ) {
     const stateWalmarts = walmartLocations.filter((w) => w.state === stateAbbr);
     const validLinacsForOsrmDest = linacRowsForDriveTimeOsrm(stateAbbr, linacLocations);
@@ -433,9 +470,14 @@ async function computeMetricsForStateAbbrev(
 
     const needsOsrm = validLinacsForOsrmDest.length > 0 && walmartsWithCoordsForOsrm.length > 0;
 
-    let durationsMatrix = null;
+    let linacWithin = null;
     if (needsOsrm) {
-        durationsMatrix = await getDriveTimes(walmartsWithCoordsForOsrm, validLinacsForOsrmDest);
+        linacWithin = await reach.anyWithin(
+            walmartsWithCoordsForOsrm,
+            validLinacsForOsrmDest,
+            driveTimeThresholdSeconds,
+            'linac'
+        );
     }
 
     const radiusMilesForDisplay = (driveTimeThresholdSeconds / 3600) * AVG_DRIVE_MPH;
@@ -473,11 +515,8 @@ async function computeMetricsForStateAbbrev(
         let isWithinRange = false;
 
         if (needsOsrm) {
-            const row = durationsMatrix[rowIndex];
+            isWithinRange = linacWithin[rowIndex];
             rowIndex += 1;
-            isWithinRange = Array.isArray(row) && row.some(
-                (seconds) => seconds != null && seconds <= driveTimeThresholdSeconds
-            );
         }
 
         if (!isWithinRange) {
@@ -510,13 +549,14 @@ async function computeMetricsForStateAbbrev(
         } else {
             // Hospital backstop uses its own fixed threshold (HOSPITAL_BACKSTOP_THRESHOLD_SECONDS),
             // NOT the slider-driven LINAC threshold. Two clinically distinct questions.
-            const hospDurations = await getDriveTimes(linacGapWalmartsValidCoords, validHospDestOsrm);
+            const hospWithin = await reach.anyWithin(
+                linacGapWalmartsValidCoords,
+                validHospDestOsrm,
+                HOSPITAL_BACKSTOP_THRESHOLD_SECONDS,
+                'hospital'
+            );
             for (let gi = 0; gi < linacGapWalmartsValidCoords.length; gi++) {
-                const row = hospDurations[gi];
-                const nearHospital =
-                    Array.isArray(row) &&
-                    row.some((seconds) => seconds != null && seconds <= HOSPITAL_BACKSTOP_THRESHOLD_SECONDS);
-                if (nearHospital) {
+                if (hospWithin[gi]) {
                     viableGapWalmarts += 1;
                 } else {
                     systemicGapWalmarts += 1;
@@ -560,9 +600,219 @@ async function computeMetricsForStateAbbrev(
         cityCentersWithinRange: totalCenters,
         linacsWithinRange: totalLinacs,
         totalHospitals,
-        hospitalBackstopMinutes: HOSPITAL_BACKSTOP_MINUTES
+        hospitalBackstopMinutes: HOSPITAL_BACKSTOP_MINUTES,
+        source: reach.source
     };
 }
+
+// -----------------------------------------------------------------------------
+// Precomputed drive-time snapshot (src/data/drive-time-snapshot.json)
+//
+// Built offline by scripts/build-drive-time-snapshot.js: for every Walmart, its minimum OSRM
+// drive time to any LINAC destination and (where it could ever be a LINAC gap) to any eligible
+// hospital. With those minima every slider value is answered in memory, identically to a live run.
+//
+// The results are FROZEN to the committed snapshot (built 2026-11-21). The app never calls OSRM
+// on its own: the snapshot's fingerprint (exactly the coordinates OSRM would be sent) is checked
+// at startup and a mismatch only logs a warning.
+//
+// METRICS_SOURCE: 'snapshot' (default — frozen results, never OSRM), 'auto' (snapshot while its
+// fingerprint matches the data, else live OSRM), or 'live' (always OSRM). To unfreeze after a
+// data change: run scripts/build-drive-time-snapshot.js and commit the new file, or set 'auto'/'live'.
+// -----------------------------------------------------------------------------
+const DRIVE_TIME_SNAPSHOT_FILE = './src/data/drive-time-snapshot.json';
+const METRICS_SOURCE = (() => {
+    const v = String(process.env.METRICS_SOURCE || 'snapshot').trim().toLowerCase();
+    return ['auto', 'live', 'snapshot'].includes(v) ? v : 'snapshot';
+})();
+
+/** OSRM coordinate string for a row — the exact `lon,lat` text getDriveTimesSingle sends. */
+function osrmCoordString(row) {
+    const { lat, lon } = geoLatLonFromRow(row);
+    return `${Number(lon.toFixed(5))},${Number(lat.toFixed(5))}`;
+}
+
+/** Snapshot key: drive times depend only on the store's state (destination rules) and its OSRM coordinate. */
+function snapshotStoreKey(w) {
+    return `${w.state}|${osrmCoordString(w)}`;
+}
+
+/** Market states the analysis covers: union of Walmart and LINAC state codes (same as the US aggregate). */
+function analysisStateCodes(walmartLocations, linacLocations) {
+    return [...new Set([
+        ...walmartLocations.map((w) => w.state),
+        ...linacLocations.map((l) => l.States)
+    ].filter(Boolean))].sort();
+}
+
+/**
+ * Hash of everything that determines the snapshot's drive times: per market state, the store
+ * coordinates and the LINAC / hospital destination coordinates OSRM would be given.
+ */
+function computeDriveTimeFingerprint(walmartLocations, linacLocations, hospitalLocations) {
+    const hash = crypto.createHash('sha256');
+    const destHashCache = new Map();
+    const destHash = (rows) => {
+        const s = rows.map(osrmCoordString).join(';');
+        if (!destHashCache.has(s)) {
+            destHashCache.set(s, crypto.createHash('sha256').update(s).digest('hex'));
+        }
+        return destHashCache.get(s);
+    };
+    const hospitals = Array.isArray(hospitalLocations) ? hospitalLocations : [];
+    for (const code of analysisStateCodes(walmartLocations, linacLocations)) {
+        const stores = walmartLocations
+            .filter((w) => w.state === code && walmartRowHasValidCoords(w))
+            .map(osrmCoordString);
+        hash.update(`${code}\n${stores.join(';')}\n`);
+        hash.update(`L${destHash(linacRowsForDriveTimeOsrm(code, linacLocations))}\n`);
+        hash.update(`H${destHash(hospitalRowsForDriveTimeOsrm(code, hospitals))}\n`);
+    }
+    return hash.digest('hex');
+}
+
+let _snapshotState = { inputs: null, snapshot: null, reason: '' };
+
+/**
+ * Returns { snapshot, reason }: the parsed snapshot if it exists and matches the current data,
+ * else null with a human-readable reason. Re-validated only when a dataset or the file changes.
+ */
+function getDriveTimeSnapshot(walmartLocations, linacLocations, hospitalLocations) {
+    if (METRICS_SOURCE === 'live') {
+        return { snapshot: null, reason: 'METRICS_SOURCE=live' };
+    }
+    const loaded = loadDataFromFile(DRIVE_TIME_SNAPSHOT_FILE, { optional: true });
+    // A missing file comes back as a fresh [] each call; normalize so the memo below still hits.
+    const file = Array.isArray(loaded) ? null : loaded;
+    const inputs = [file, walmartLocations, linacLocations, hospitalLocations];
+    if (_snapshotState.inputs && _snapshotState.inputs.every((x, i) => x === inputs[i])) {
+        return _snapshotState;
+    }
+
+    let snapshot = null;
+    let reason = '';
+    if (!file || !file.stores) {
+        reason = 'no snapshot file';
+    } else if (file.version !== 1) {
+        reason = `unsupported snapshot version ${file.version}`;
+    } else if (file.fingerprint !== computeDriveTimeFingerprint(walmartLocations, linacLocations, hospitalLocations)) {
+        reason = 'snapshot is stale (data or destination rules changed since it was built)';
+        if (METRICS_SOURCE === 'snapshot') {
+            // Frozen: keep serving the committed results. Stores added since the build have no
+            // entry and their requests fail with a "rebuild it" error rather than running OSRM.
+            console.warn(
+                `[Snapshot] ${reason} — still serving the frozen results from ${file.generatedAt}. Rebuild with scripts/build-drive-time-snapshot.js to pick up the changes.`
+            );
+            snapshot = file;
+        }
+    } else {
+        snapshot = file;
+    }
+
+    if (snapshot) {
+        console.log(
+            `[Snapshot] Using precomputed drive times from ${snapshot.generatedAt} (${Object.keys(snapshot.stores).length} store locations, slider ≥ ${snapshot.minDriveMinutes} min)`
+        );
+    } else {
+        console.warn(`[Snapshot] Not in use — ${reason}. Metrics will run live OSRM.`);
+    }
+    _snapshotState = { inputs, snapshot, reason };
+    return _snapshotState;
+}
+
+/**
+ * Picks how to answer a metrics request at this drive time. Returns { reach } or { error } when
+ * METRICS_SOURCE=snapshot and the snapshot cannot answer.
+ */
+function chooseReachability(driveTimeThresholdSeconds, walmartLocations, linacLocations, hospitalLocations) {
+    const { snapshot, reason } = getDriveTimeSnapshot(walmartLocations, linacLocations, hospitalLocations);
+    let whyNot = reason;
+    if (snapshot) {
+        // Hospital minima were only computed for stores that can be a LINAC gap at ≥ minDriveMinutes.
+        if (driveTimeThresholdSeconds >= snapshot.minDriveMinutes * 60) {
+            return { reach: snapshotReachability(snapshot) };
+        }
+        whyNot = `drive time below the snapshot's ${snapshot.minDriveMinutes}-minute minimum`;
+    }
+    if (METRICS_SOURCE === 'snapshot') {
+        return { error: `Precomputed results unavailable: ${whyNot}` };
+    }
+    return { reach: liveOsrmReachability };
+}
+
+function parseDriveTimeThresholdSeconds(query, AVG_DRIVE_MPH) {
+    const dmRaw = query.driveTimeMinutes;
+    const radiusRaw = query.radius;
+    if (dmRaw != null && dmRaw !== '') {
+        const dm = parseFloat(dmRaw);
+        const minutes = Number.isFinite(dm) ? dm : 60;
+        return minutes * 60;
+    }
+    if (radiusRaw != null && radiusRaw !== '') {
+        const radiusMiles = parseFloat(radiusRaw);
+        const miles = Number.isFinite(radiusMiles) ? radiusMiles : 35;
+        return (miles / AVG_DRIVE_MPH) * 3600;
+    }
+    return 3600;
+}
+
+/** Whether metrics are being served from the snapshot — lets the UI pick its loading message. */
+app.get('/api/metrics-source', (req, res) => {
+    const walmartLocations = loadDataset('walmart-locations.json');
+    const linacLocations = loadDataset('linac-locations.json');
+    const hospitalLocations = loadDataset('hospital-locations.json');
+    const { snapshot, reason } = getDriveTimeSnapshot(walmartLocations, linacLocations, hospitalLocations);
+    res.json(
+        snapshot
+            ? {
+                  source: 'snapshot',
+                  generatedAt: snapshot.generatedAt,
+                  minDriveMinutes: snapshot.minDriveMinutes
+              }
+            : { source: METRICS_SOURCE === 'snapshot' ? 'unavailable' : 'live', reason }
+    );
+});
+
+/**
+ * Every state's metrics in one response, for the metrics table. Snapshot only — a live run of all
+ * states would take many minutes in one request, so without a usable snapshot this returns 409 and
+ * the table falls back to its per-state /api/metrics loop.
+ */
+app.get('/api/metrics/states', async (req, res) => {
+    const walmartLocations = loadDataset('walmart-locations.json');
+    const linacLocations = loadDataset('linac-locations.json');
+    const hospitalLocations = loadDataset('hospital-locations.json');
+    const AVG_DRIVE_MPH = 50;
+    const driveTimeThresholdSeconds = parseDriveTimeThresholdSeconds(req.query, AVG_DRIVE_MPH);
+
+    const choice = chooseReachability(driveTimeThresholdSeconds, walmartLocations, linacLocations, hospitalLocations);
+    if (!choice.reach || choice.reach.source !== 'snapshot') {
+        return res.status(409).json({ error: 'Snapshot unavailable', message: choice.error || 'Use /api/metrics per state.' });
+    }
+
+    try {
+        const states = {};
+        for (const code of analysisStateCodes(walmartLocations, linacLocations)) {
+            const m = await computeMetricsForStateAbbrev(
+                code,
+                walmartLocations,
+                linacLocations,
+                hospitalLocations,
+                driveTimeThresholdSeconds,
+                AVG_DRIVE_MPH,
+                choice.reach
+            );
+            // The table needs counts only; drop the pin lists to keep the payload small.
+            delete m.linacGapWalmartPins;
+            delete m.systemicGapWalmartPins;
+            states[code] = m;
+        }
+        return res.json({ source: 'snapshot', states });
+    } catch (err) {
+        console.error('[Server] Snapshot metrics failed (all states):', err.message || err);
+        return res.status(503).json({ error: 'Metrics unavailable', message: err.message || String(err) });
+    }
+});
 
 app.get('/api/metrics', async (req, res) => {
     const walmartLocations = loadDataset('walmart-locations.json');
@@ -577,33 +827,23 @@ app.get('/api/metrics', async (req, res) => {
     const AVG_DRIVE_MPH = 50;
 
     /** Prefer driveTimeMinutes (true OSRM ceiling). Legacy ?radius= miles uses 50 mph proxy. Default 60 min. */
-    let driveTimeThresholdSeconds;
-    const dmRaw = req.query.driveTimeMinutes;
-    const radiusRaw = req.query.radius;
-    if (dmRaw != null && dmRaw !== '') {
-        const dm = parseFloat(dmRaw);
-        const minutes = Number.isFinite(dm) ? dm : 60;
-        driveTimeThresholdSeconds = minutes * 60;
-    } else if (radiusRaw != null && radiusRaw !== '') {
-        const radiusMiles = parseFloat(radiusRaw);
-        const miles = Number.isFinite(radiusMiles) ? radiusMiles : 35;
-        driveTimeThresholdSeconds = (miles / AVG_DRIVE_MPH) * 3600;
-    } else {
-        driveTimeThresholdSeconds = 3600;
-    }
+    const driveTimeThresholdSeconds = parseDriveTimeThresholdSeconds(req.query, AVG_DRIVE_MPH);
 
     if (!stateAbbr || stateAbbr === '') {
         return res.status(400).json({ error: 'Missing state', message: 'Query parameter state is required (e.g. CA or US).' });
     }
 
+    const choice = chooseReachability(driveTimeThresholdSeconds, walmartLocations, linacLocations, hospitalLocations);
+    if (choice.error) {
+        return res.status(503).json({ error: 'Metrics unavailable', message: choice.error });
+    }
+    const reach = choice.reach;
+
     /** National row: sum state-level metrics (same OSRM semantics as single-state queries). No single huge Table call. */
     if (stateAbbr === 'US') {
         // Union of state codes across both fixtures so inventory in states with no Walmarts
         // (or vice versa) still rolls into the national totals.
-        const codes = [...new Set([
-            ...walmartLocations.map((w) => w.state),
-            ...linacLocations.map((l) => l.States)
-        ].filter(Boolean))].sort();
+        const codes = analysisStateCodes(walmartLocations, linacLocations);
         const totals = {
             walmartsOutsideRange: 0,
             viableGapWalmarts: 0,
@@ -614,11 +854,12 @@ app.get('/api/metrics', async (req, res) => {
             cityCentersWithinRange: 0,
             linacsWithinRange: 0,
             totalHospitals: 0,
-            hospitalBackstopMinutes: HOSPITAL_BACKSTOP_MINUTES
+            hospitalBackstopMinutes: HOSPITAL_BACKSTOP_MINUTES,
+            source: reach.source
         };
 
         console.log(
-            `[Server] US metrics — aggregating ${codes.length} state-level OSRM runs (parallelism ${US_METRICS_STATE_CONCURRENCY})`
+            `[Server] US metrics — aggregating ${codes.length} state-level runs (${reach.source}, parallelism ${US_METRICS_STATE_CONCURRENCY})`
         );
 
         try {
@@ -632,7 +873,8 @@ app.get('/api/metrics', async (req, res) => {
                             linacLocations,
                             hospitalLocations,
                             driveTimeThresholdSeconds,
-                            AVG_DRIVE_MPH
+                            AVG_DRIVE_MPH,
+                            reach
                         )
                     )
                 );
@@ -672,7 +914,8 @@ app.get('/api/metrics', async (req, res) => {
             linacLocations,
             hospitalLocations,
             driveTimeThresholdSeconds,
-            AVG_DRIVE_MPH
+            AVG_DRIVE_MPH,
+            reach
         );
         return res.json(result);
     } catch (err) {
@@ -989,7 +1232,15 @@ module.exports = {
     hospitalEligibleType,
     HOSPITAL_BACKSTOP_MINUTES,
     HOSPITAL_BACKSTOP_THRESHOLD_SECONDS,
-    geoLatLonFromRow
+    geoLatLonFromRow,
+    analysisStateCodes,
+    snapshotStoreKey,
+    computeDriveTimeFingerprint,
+    getDriveTimeSnapshot,
+    DRIVE_TIME_SNAPSHOT_FILE,
+    computeMetricsForStateAbbrev,
+    liveOsrmReachability,
+    snapshotReachability
 };
 
 /**

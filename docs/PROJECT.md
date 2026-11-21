@@ -140,6 +140,21 @@ Sharding (**`getDriveTimes`** when **`S + D`** exceeds **`OSRM_MAX_COORDINATES_P
 - **In-memory Table cache (`node-cache`):** optional (**`OSRM_CACHE_ENABLED`** default on). Cache key **`sha256`** of **`coordPathSegment|sourcesParam|destParam`**; TTL **`OSRM_CACHE_TTL_SECONDS`** (default seven days); optional cap **`OSRM_CACHE_MAX_KEYS`**.  
 - **US aggregates:** **`state=US`** runs **the same OSRM semantics per Walmart state** (`w.state`), in parallel batches of **`US_METRICS_STATE_CONCURRENCY`** (default **4**, max **24**)—no single national Table matrix.
 
+### Precomputed snapshot (default serving path)
+
+Because the inputs are settled, **`/api/metrics`** normally answers from **`src/data/drive-time-snapshot.json`** rather than calling OSRM. The file is built by **`scripts/build-drive-time-snapshot.js`**, which runs the same `getDriveTimes` calls with the same per-state destination sets described above and keeps, per Walmart (keyed by state + the exact OSRM coordinate string):
+
+- **`l`** — minimum non-null duration (seconds) to any LINAC destination, or `null`;
+- **`h`** — minimum non-null duration to any eligible hospital destination, or `null`, recorded only where the store can be a LINAC gap at the slider minimum (`l` is `null` or `l > 15 min`).
+
+"Any destination ≤ T" is equivalent to "minimum ≤ T", so `computeMetricsForStateAbbrev` gives identical results whether its reachability strategy is **`liveOsrmReachability`** or **`snapshotReachability`**, for any slider value ≥ `minDriveMinutes` (15) and any hospital backstop ceiling.
+
+**Staleness guard:** the snapshot stores a **fingerprint** (SHA-256 over, per market state, the store coordinates and the LINAC and hospital destination coordinates as sent to OSRM). The server recomputes it whenever a data file changes. **Results are frozen by default** (`METRICS_SOURCE=snapshot`): on mismatch the server logs a warning and keeps serving the committed snapshot, never calling OSRM; stores added after the build have no entry, and requests that need them return 503 asking for a rebuild. With `METRICS_SOURCE=auto` a mismatch falls back to live OSRM instead.
+
+**`METRICS_SOURCE`** env: `snapshot` (default, frozen), `auto`, or `live`.
+
+Related endpoints: **`GET /api/metrics-source`** (`{ source: 'snapshot' | 'live', generatedAt?, minDriveMinutes?, reason? }`; the UI uses it to choose its loading text) and **`GET /api/metrics/states?driveTimeMinutes=`** (every state's counts in one response, snapshot only, 409 otherwise; the metrics table falls back to its per-state loop on 409). Every metrics response carries **`source`**.
+
 ### Alaska / Hawaii / Puerto Rico destination rule
 
 **Puerto Rico is out of scope:** `loadDataset()` in `server.js` drops every row whose state is in **`EXCLUDED_ANALYSIS_REGIONS`** (`PR`) from the Walmart, LINAC, and hospital files before any endpoint or script sees them. PR stays in `OSRM_BORDER_ISOLATED_STATES` only as a safeguard.
@@ -214,6 +229,8 @@ LINAC/
 | GET | `/api/cities` | Unique `Cities` from `city-centers.json` (empty if file missing) |
 | GET | `/api/map-data` | Query: `radius`, `city`, `initial`. Returns **`{ walmart, cityCenter, linac, hospital }`**. Hospitals: **OPEN**, **TYPE ∈ {GENERAL ACUTE CARE, CRITICAL ACCESS}**, valid coords; Walmarts unfiltered; LINACs filtered to coord-valid rows. |
 | GET | `/api/metrics` | Query: **`state`**, **`driveTimeMinutes`** (or legacy **`radius`**) — controls **LINAC** reachability only. Adds **`viableGapWalmarts`** / **`systemicGapWalmarts`** using OSRM to **OPEN hospitals with `TYPE` ∈ {GENERAL ACUTE CARE, CRITICAL ACCESS}**, evaluated at a **fixed 30-min** ceiling (returned as **`hospitalBackstopMinutes`**), regardless of the LINAC slider. **`systemicGapWalmartPins`**: **`{ latitude, longitude, name, … }[]`** aligned with **`systemicGapWalmarts`** for a single **`state`**; for **`state=US`**, **`[]`** (no merged pins). Used on the map for **Systemic gap (OSRM)** markers. |
+| GET | `/api/metrics/states` | Query: **`driveTimeMinutes`**. All states' metrics (counts, no pins) in one response from the precomputed snapshot; **409** when no usable snapshot. |
+| GET | `/api/metrics-source` | Whether metrics are served from the snapshot or live OSRM. |
 | GET | `/api/state-boundary/:state` | Returns `[{ geojson }]` from Nominatim for `US` or `"StateName, United States"`. |
 
 Static assets (HTML, JS, CSS, images) are served from `public/`.

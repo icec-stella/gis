@@ -24,6 +24,28 @@ let gapContextHospMin = null;
  */
 const HOSPITAL_BACKSTOP_MINUTES = 30;
 
+/**
+ * Where /api/metrics gets its drive times: 'snapshot' (precomputed, returns instantly) or 'live'
+ * (OSRM on every request, minutes per run). Read once at startup from /api/metrics-source.
+ */
+let metricsSource = { source: 'live' };
+
+async function loadMetricsSource() {
+    try {
+        metricsSource = await fetchWithCacheBusting('/api/metrics-source');
+    } catch (error) {
+        console.warn('[Metrics] Could not read metrics source; assuming live OSRM.', error);
+    }
+}
+
+/** True when the server answers metrics from the precomputed snapshot at this drive time. */
+function metricsArePrecomputed(minutes) {
+    return (
+        metricsSource.source === 'snapshot' &&
+        Number(minutes) >= Number(metricsSource.minDriveMinutes || 0)
+    );
+}
+
 function getDriveTimeMinutes() {
     const el = document.getElementById('max-drive-minutes');
     if (!el) return 60;
@@ -1048,9 +1070,11 @@ async function updateAnalysis() {
 
     let progress = null;
     try {
-        const loadingNote = state === 'US'
-            ? 'Running intensive OSRM drive-time calculations for every state — the nationwide run can take several minutes.'
-            : 'Running intensive OSRM drive-time calculations — this can take a minute or two.';
+        const loadingNote = metricsArePrecomputed(getDriveTimeMinutes())
+            ? 'Loading precomputed drive-time results…'
+            : state === 'US'
+              ? 'Running intensive OSRM drive-time calculations for every state — the nationwide run can take several minutes.'
+              : 'Running intensive OSRM drive-time calculations — this can take a minute or two.';
         progress = showAnalysisLoading(loadingNote);
 
         // A fresh analysis invalidates any previously computed gaps until this one completes.
@@ -1250,7 +1274,7 @@ async function initializeApp() {
     document.getElementById('dashboard-button').classList.add('d-none');
     document.getElementById('location-toggle-container').classList.add('d-none');
     
-    await populateStateDropdown();
+    await Promise.all([populateStateDropdown(), loadMetricsSource()]);
 
     // Apply the default layer toggles (Walmarts + Hospitals + LINAC Centers on, Gaps off) and
     // sync the legend to what is actually visible.
@@ -1420,7 +1444,10 @@ function downloadMetricsJSON() {
     document.body.removeChild(link);
 }
 
-function metricsTableLoadingRow(doneStates, totalStates) {
+function metricsTableLoadingRow(doneStates, totalStates, showLiveWarning = true) {
+    const warning = showLiveWarning
+        ? '<small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>'
+        : '';
     return `
             <tr id="metrics-table-loading-banner">
                 <td colspan="7" class="text-center py-2 text-muted bg-light border-bottom">
@@ -1429,7 +1456,7 @@ function metricsTableLoadingRow(doneStates, totalStates) {
                             <div class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></div>
                             <span>Loading state metrics (${doneStates} / ${totalStates})...</span>
                         </div>
-                        <small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>
+                        ${warning}
                     </div>
                 </td>
             </tr>`;
@@ -1504,6 +1531,27 @@ async function populateTableData() {
             );
 
         console.log(`[Table] OSRM reachability per state (${minutes} min; cross-border contiguous, AK/HI isolated, PR excluded). US row = sum.`);
+
+        // Precomputed snapshot: every state in one fast request. Falls back to the per-state
+        // live OSRM loop below if the server has no usable snapshot (409) or the request fails.
+        if (metricsArePrecomputed(minutes)) {
+            tableBody.innerHTML = metricsTableLoadingRow(0, states.length, false);
+            try {
+                const all = await fetchWithCacheBusting(
+                    `/api/metrics/states?driveTimeMinutes=${encodeURIComponent(minutes)}`
+                );
+                const byState = all.states || {};
+                const rows = states.filter((s) => byState[s.value]);
+                const list = rows.map((s) => byState[s.value]);
+                tableBody.innerHTML =
+                    renderMetricsRow('United States (sum)', sumMetricsTotals(list), true) +
+                    rows.map((s) => renderMetricsRow(s.text, byState[s.value], false)).join('');
+                console.log('[Table] Metrics table ready from precomputed snapshot.');
+                return;
+            } catch (error) {
+                console.warn('[Table] Snapshot table unavailable; falling back to live OSRM per state.', error);
+            }
+        }
 
         let tableRows = '';
         /** @type {{ walmartsOutsideRange: number, viableGapWalmarts?: number, systemicGapWalmarts?: number, totalWalmarts: number, cityCentersWithinRange: number, linacsWithinRange: number, totalHospitals?: number }[]} */

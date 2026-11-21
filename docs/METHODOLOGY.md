@@ -79,6 +79,10 @@ The drive-time matrices are batched and tiled to stay within OSRM URL length and
 
 The public OSRM demo router is intended for testing and small-scale use. It does not pin an OSRM build, an OSM extract date, or any service-level guarantee. For publication-grade reproducibility, the base URL should be re-pointed at a self-hosted OSRM instance with a recorded OSM extract date and OSRM version. The figures reported here are reproducible up to the OSM extract vintage that the demo router happens to be serving on the day of the run.
 
+### Precomputed snapshot
+
+The web app serves its figures from a one-time OSRM run saved in `src/data/drive-time-snapshot.json` (built by `scripts/build-drive-time-snapshot.js`; its `generatedAt` field records the run date). For each Walmart it keeps the minimum duration to any LINAC destination and, for stores that can be a LINAC gap, to any qualifying hospital. Because the classifications in §6 depend only on whether *some* destination falls within a threshold, i.e. whether the minimum does, these values give the same classifications as a live run for every LINAC threshold from 15 to 180 minutes and for the 30-minute hospital threshold. This also pins the published figures to a single run of the demo router, rather than to whichever OSM extract it serves when a user opens the app. The results are frozen to this run: if the input data or routing rules change later, the app logs that the snapshot no longer matches but continues to report the frozen figures until the snapshot is rebuilt.
+
 ---
 
 ## 5. Routing rules

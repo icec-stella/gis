@@ -79,7 +79,19 @@ Before you begin, please ensure you have completed the steps in the **Prerequisi
     http://localhost:5025
     ```
 
-The app needs an internet connection: drive times come from the public OSRM server, and map tiles and state boundaries come from OpenStreetMap.
+The app needs an internet connection for map tiles and state boundaries (OpenStreetMap). Drive-time results are served from a precomputed snapshot (see [Precomputed drive times](#precomputed-drive-times)), so Run Analysis and the metrics table load in about a second. The results are frozen to the snapshot built on 21 November 2026; the app does not call OSRM. The live OSRM code is kept and can be switched back on with `METRICS_SOURCE` (see [Environment Variables](#environment-variables)).
+
+### Precomputed drive times
+
+`src/data/drive-time-snapshot.json` stores, for every Walmart, its shortest OSRM drive time to any LINAC center and (for stores that can be a LINAC gap) to any qualifying hospital. These minimums reproduce a live OSRM run exactly for every slider value from 15 to 180 minutes.
+
+At startup the server checks the snapshot against the current data files and routing rules. If anything has changed (for example, an updated Walmart, LINAC or hospital file), it logs a warning but keeps serving the frozen results. To bring the results up to date after a data change, rebuild the snapshot:
+
+```bash
+node scripts/build-drive-time-snapshot.js
+```
+
+The rebuild takes roughly 30–60 minutes against the public OSRM server and resumes where it left off if interrupted. Commit the regenerated file so deployments pick it up.
 
 ### Development
 
@@ -95,7 +107,7 @@ npm run dev
 npm test
 ```
 
-Integration tests check `/api/metrics` for ten representative states against the live OSRM server. They require network access and take around 5 minutes. Set `SKIP_OSRM_METRICS_TESTS=1` to skip them.
+Tests check that the drive-time snapshot matches the current data and that its results are consistent, then compare snapshot results with live OSRM for a few small states and check `/api/metrics` for ten representative states. The live comparisons need network access and take a few minutes; set `SKIP_OSRM_METRICS_TESTS=1` to run only the offline checks.
 
 ## Deployment
 
@@ -120,6 +132,7 @@ This application includes several security features to protect against abuse and
 All are optional.
 
 - `PORT`: Server port (default: `5025`)
+- `METRICS_SOURCE`: `snapshot` (default: frozen precomputed results, never runs OSRM), `auto` (use the snapshot while it matches the data, otherwise live OSRM), or `live` (always run OSRM)
 - `ALLOWED_IFRAME_DOMAINS`: Space-separated list of sites allowed to embed the app in an iframe (default: `*`, any site)
 - `OSRM_MAX_COORDS_PER_REQUEST`: Max coordinates per OSRM request; larger queries are split (default: `96`, range 40–140)
 - `OSRM_CACHE_ENABLED`: In-memory cache of OSRM responses (default: on)
@@ -152,6 +165,8 @@ The application uses the following data files located in `src/data/`:
 ## Analysis Scripts
 
 Offline reports in `scripts/` (run with `node scripts/<name>.js`). Generated files go to `scripts/output/`, which is not committed. See [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) §10 for details.
+
+-   `build-drive-time-snapshot.js`: Rebuilds `src/data/drive-time-snapshot.json`, the precomputed drive times the app serves (see [Precomputed drive times](#precomputed-drive-times)). Its output is committed.
 
 -   `gap-backstop-hospital-type.js`: For each viable-gap Walmart, the type of its nearest qualifying hospital (general acute vs critical access).
 -   `viable-gap-census-population.js`: Viable-gap Walmarts matched to Census city population (requires the output of `gap-backstop-hospital-type.js`).
