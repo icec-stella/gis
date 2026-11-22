@@ -7,7 +7,7 @@ For architecture and API details see [`docs/PROJECT.md`](docs/PROJECT.md); for h
 ## Features
 
 -   **Interactive Map**: Displays Walmart stores, LINAC centers, and hospitals (general acute care and critical access) on a map of the United States.
--   **State-based Filtering**: Analyze the whole US or a single state, with its boundary drawn on the map.
+-   **State-based Filtering**: Analyze one state at a time, with its boundary drawn on the map; nationwide totals are in the metrics table.
 -   **Drive-Time Analysis**: Set a maximum drive time (15–180 minutes, default 60) and compute gaps using [OSRM](https://project-osrm.org/) road-network routing — not straight-line distance.
 -   **Gap Classification**:
     -   **Viable gaps**: Walmarts with no LINAC in range, but a qualifying hospital within ~30 minutes (a possible host site for a future LINAC).
@@ -21,7 +21,7 @@ For architecture and API details see [`docs/PROJECT.md`](docs/PROJECT.md); for h
 -   **Frontend**: HTML, CSS, JavaScript, [Bootstrap](https://getbootstrap.com/), [Leaflet.js](https://leafletjs.com/)
 -   **Backend**: [Node.js](https://nodejs.org/) 22.x, [Express.js](https://expressjs.com/)
 -   **Routing**: [OSRM Table service](https://project-osrm.org/docs/v5.24.0/api/#table-service) (public demo server) for drive times
--   **Maps**: [OpenStreetMap](https://www.openstreetmap.org/) tiles, and state boundaries from Nominatim
+-   **Maps**: [OpenStreetMap](https://www.openstreetmap.org/) tiles; state boundaries saved from Nominatim (full detail) in `src/data/state-boundaries/`
 -   **Data**: Location data is stored in JSON files under `src/data/`.
 
 ## Setup and Installation
@@ -79,7 +79,7 @@ Before you begin, please ensure you have completed the steps in the **Prerequisi
     http://localhost:5025
     ```
 
-The app needs an internet connection for map tiles and state boundaries (OpenStreetMap). Drive-time results are served from a precomputed snapshot (see [Precomputed drive times](#precomputed-drive-times)), so Run Analysis and the metrics table load in about a second. The results are frozen to the snapshot built on 21 November 2026; the app does not call OSRM. The live OSRM code is kept and can be switched back on with `METRICS_SOURCE` (see [Environment Variables](#environment-variables)).
+The app needs an internet connection for map tiles (OpenStreetMap). State and US outlines are served from `src/data/state-boundaries/`, saved unsimplified from Nominatim on 21 November 2026. Drive-time results are served from a precomputed snapshot (see [Precomputed drive times](#precomputed-drive-times)), so Run Analysis and the metrics table load in about a second. The results are frozen to the snapshot built on 21 November 2026; the app does not call OSRM. The live OSRM code is kept and can be switched back on with `METRICS_SOURCE` (see [Environment Variables](#environment-variables)).
 
 ### Precomputed drive times
 
@@ -142,7 +142,7 @@ All are optional.
 
 ## How to Use
 
-1.  **Select a State**: Use the dropdown menu on the left to choose the United States or a single state.
+1.  **Select a State**: Use the dropdown menu on the left to choose a state. **Run Analysis** stays disabled until a state is selected; nationwide totals are in the metrics table ("View Table").
 
 2.  **Set the Drive Time**: Use the slider to set the maximum drive time in minutes.
 

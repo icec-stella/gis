@@ -123,7 +123,7 @@ const Z_INDEX_HOSPITAL = 0;
 /** Darker pin fills for contrast on the basemap (legend uses the same colors). */
 const PIN_LINAC_HEX = '#1A7A42';
 const PIN_HOSPITAL_HEX = '#B57EDC';
-const PIN_SYSTEMIC_HEX = '#1F1F1F';
+const PIN_SYSTEMIC_HEX = '#FFC107';
 
 const MARKER_PIN_PATH =
     'M12.5 0C5.596 0 0 5.596 0 12.5c0 1.79.464 3.472 1.276 4.926L12.5 41l11.224-23.574A12.45 12.45 0 0 0 25 12.5C25 5.596 19.404 0 12.5 0z';
@@ -245,42 +245,83 @@ function walmartPopupHTML(marker, mode) {
 }
 
 /**
- * Apply the current layer-toggle state to all markers. A Walmart that is a gap renders red (viable) / black (systemic)
+ * Apply the current layer-toggle state to all markers. A Walmart that is a gap renders red (viable) / yellow (systemic)
  * only while the LINAC Gaps layer is on; otherwise it renders as a plain blue Walmart (or hides).
  */
+/**
+ * Pins are kept ON the map only while visible (hidden layers are removed, not made transparent),
+ * so pans / zooms / fly animations only move what the user can see. Removals are immediate;
+ * additions go through a queue drained a few milliseconds per animation frame so adding
+ * thousands of pins never freezes the page (spinners and map animations stay smooth).
+ */
+let markerAddQueue = [];
+let markerAddScheduled = false;
+const MARKER_ADD_BUDGET_MS = 8;
+
+function drainMarkerAddQueue() {
+    markerAddScheduled = false;
+    const start = performance.now();
+    let i = 0;
+    while (i < markerAddQueue.length && performance.now() - start < MARKER_ADD_BUDGET_MS) {
+        const m = markerAddQueue[i++];
+        if (m._shown && !map.hasLayer(m)) m.addTo(map);
+    }
+    markerAddQueue = markerAddQueue.slice(i);
+    if (markerAddQueue.length) {
+        markerAddScheduled = true;
+        requestAnimationFrame(drainMarkerAddQueue);
+    }
+}
+
+function setMarkerShown(marker, shown) {
+    marker._shown = shown;
+    if (shown) {
+        if (!map.hasLayer(marker)) markerAddQueue.push(marker);
+    } else if (map.hasLayer(marker)) {
+        marker.closePopup();
+        map.removeLayer(marker);
+    }
+}
+
 function applyLayerVisibility() {
     const ls = getLayerState();
+    markerAddQueue = [];
 
-    hospitalMarkers.forEach((m) => {
-        m.setOpacity(ls.hospitals ? 1 : 0);
-        if (!ls.hospitals) m.closePopup();
-    });
-    linacMarkers.forEach((m) => {
-        m.setOpacity(ls.linac ? 1 : 0);
-        if (!ls.linac) m.closePopup();
-    });
+    hospitalMarkers.forEach((m) => setMarkerShown(m, ls.hospitals));
+    linacMarkers.forEach((m) => setMarkerShown(m, ls.linac));
 
     walmartMarkers.forEach((marker) => {
         let mode = null;
         if (ls.gaps && marker._isLinacGap) {
             mode = marker._isSystemicGap ? 'systemic' : 'gap';
-            marker.setIcon(mode === 'systemic' ? systemicMarkerIcon : redMarkerIcon);
-            marker.setZIndexOffset(mode === 'systemic' ? Z_INDEX_SYSTEMIC : Z_INDEX_GAP);
-            marker.setOpacity(1);
         } else if (ls.walmarts) {
             mode = 'walmart';
-            marker.setIcon(blueMarkerIcon);
-            marker.setZIndexOffset(Z_INDEX_WALMART);
-            marker.setOpacity(1);
-        } else {
-            marker.setOpacity(0);
-            marker.closePopup();
+        }
+        // setIcon rebuilds the pin's DOM element, so only touch pins whose kind changed.
+        if (mode && mode !== marker._iconMode) {
+            marker.setIcon(
+                mode === 'systemic' ? systemicMarkerIcon : mode === 'gap' ? redMarkerIcon : blueMarkerIcon
+            );
+            marker.setZIndexOffset(
+                mode === 'systemic' ? Z_INDEX_SYSTEMIC : mode === 'gap' ? Z_INDEX_GAP : Z_INDEX_WALMART
+            );
+            marker._iconMode = mode;
         }
         marker._popupMode = mode;
         if (mode) {
-            marker.setPopupContent(walmartPopupHTML(marker, mode));
+            const popupKey = `${mode}|${gapContextMinutes}|${gapContextHospMin}`;
+            if (popupKey !== marker._popupKey) {
+                marker.setPopupContent(walmartPopupHTML(marker, mode));
+                marker._popupKey = popupKey;
+            }
         }
+        setMarkerShown(marker, !!mode);
     });
+
+    if (markerAddQueue.length && !markerAddScheduled) {
+        markerAddScheduled = true;
+        requestAnimationFrame(drainMarkerAddQueue);
+    }
 }
 
 /** Discard any computed gap classification (e.g. when state or drive time changes). */
@@ -489,7 +530,9 @@ async function loadInitialMarkers() {
         
         clearMap();
         
-        // Create a counter for loaded markers
+        // Pin objects are created here but not added to the map; applyLayerVisibility() adds the
+        // visible ones in small per-frame batches so the page never freezes.
+        const usBounds = usBoundaryLayer ? usBoundaryLayer.getBounds() : null;
         let loadedMarkers = 0;
         const hospitalsRaw = Array.isArray(data.hospital) ? data.hospital : [];
         const totalMarkers = data.walmart.length + data.linac.length + hospitalsRaw.length;
@@ -505,11 +548,12 @@ async function loadInitialMarkers() {
             const latLng = L.latLng(location.latitude, location.longitude);
             
             // Only add marker if within US bounds
-            if (usBoundaryLayer && usBoundaryLayer.getBounds().contains(latLng)) {
+            if (usBounds && usBounds.contains(latLng)) {
                 const marker = L.marker(latLng, {
                     icon: blueMarkerIcon,
                     zIndexOffset: Z_INDEX_WALMART
-                }).addTo(map);
+                });
+                marker._iconMode = 'walmart';
 
                 // Attach source row so the sidebar can bucket by w.state (matches /api/metrics)
                 // instead of doing client-side point-in-polygon (which disagreed on border / mislabeled rows).
@@ -555,11 +599,11 @@ async function loadInitialMarkers() {
             const latLng = L.latLng(location.Latitude, location.Longitude);
             
             if (isValidUSCoordinate(parseFloat(location.Latitude), parseFloat(location.Longitude)) &&
-                (!usBoundaryLayer || usBoundaryLayer.getBounds().contains(latLng))) {
+                (!usBounds || usBounds.contains(latLng))) {
                 const marker = L.marker(latLng, {
                     icon: greenMarkerIcon,
                     zIndexOffset: Z_INDEX_LINAC
-                }).addTo(map);
+                });
                 
                 // Store the original LINAC data with the marker for side nav access
                 marker.linacData = location;
@@ -591,12 +635,12 @@ async function loadInitialMarkers() {
             const latLng = L.latLng(lat, lon);
             if (
                 isValidUSCoordinate(lat, lon) &&
-                (!usBoundaryLayer || usBoundaryLayer.getBounds().contains(latLng))
+                (!usBounds || usBounds.contains(latLng))
             ) {
                 const marker = L.marker(latLng, {
                     icon: hospitalMarkerIcon,
                     zIndexOffset: Z_INDEX_HOSPITAL
-                }).addTo(map);
+                });
                 marker.hospitalData = hospital;
                 marker.bindPopup(`
                     <strong>General acute or critical access hospital</strong><br>
@@ -619,6 +663,11 @@ async function loadInitialMarkers() {
         console.log(`Total general acute & critical access hospitals displayed (purple pins): ${hospitalMarkers.length}`);
         console.log(`LINAC entries with missing/invalid coordinates: ${missingCoordinates}`);
         console.log(`LINAC entries with coordinates outside US bounds: ${outsideUSBounds}`);
+
+        // Start streaming pins onto the map and reveal it right away — pins fill in over the
+        // next second instead of the page sitting behind a frozen spinner.
+        applyLayerVisibility();
+        hideLoadingOverlay();
     } catch (error) {
         console.error('Error loading initial markers:', error);
         hideLoadingOverlay();
@@ -664,9 +713,15 @@ function initializeEventListeners() {
         }
     });
 
-    // Changing the state also invalidates gaps until the next Run Analysis.
+    // Changing the state after an analysis: with precomputed results the new state's analysis is
+    // instant, so run it straight away (map, gaps, list and dashboard stay in sync). In live OSRM
+    // mode a run takes minutes, so just clear the old gaps until the user clicks Run Analysis.
     stateSelect.addEventListener('change', () => {
-        if (gapsComputed) {
+        analyzeButton.disabled = !stateSelect.value;
+        if (!gapsComputed) return;
+        if (metricsArePrecomputed(getDriveTimeMinutes())) {
+            updateAnalysis();
+        } else {
             invalidateGaps();
         }
     });
@@ -786,6 +841,7 @@ function initializeEventListeners() {
 
 // Update clearMap function
 function clearMap() {
+    markerAddQueue = [];
     walmartMarkers.forEach((marker) => marker.remove());
     linacMarkers.forEach((marker) => marker.remove());
     hospitalMarkers.forEach((marker) => marker.remove());
@@ -977,18 +1033,13 @@ async function populateStateDropdown() {
         
         const stateSelect = document.getElementById('state');
         
-        // Add the default "Select State" option
+        // Placeholder only — analysis is per state (no whole-US run), so nothing is selected at first
+        // and Run Analysis stays disabled until a state is picked.
         const defaultOption = document.createElement('option');
         defaultOption.value = '';
-        defaultOption.textContent = 'Select State';
+        defaultOption.textContent = 'Select a state';
         defaultOption.disabled = true;
         stateSelect.insertBefore(defaultOption, stateSelect.firstChild);
-        
-        // Add US option
-        const usOption = document.createElement('option');
-        usOption.value = 'US';
-        usOption.textContent = 'United States';
-        stateSelect.insertBefore(usOption, stateSelect.firstChild);
         
         // Add all states with full names
         states.forEach(stateCode => {
@@ -998,8 +1049,8 @@ async function populateStateDropdown() {
             stateSelect.appendChild(option);
         });
 
-        // Set initial selection to US
-        stateSelect.value = 'US';
+        stateSelect.value = '';
+        document.getElementById('analyze').disabled = true;
 
         // Markers are already loaded in initializeMap → loadInitialMarkers(); do not call again here
     } catch (error) {
@@ -1007,137 +1058,135 @@ async function populateStateDropdown() {
     }
 }
 
-// Update loadStateBoundary function
-async function loadStateBoundary(state) {
-    try {
-        // Clear existing state boundary
-        if (stateLayer) {
-            map.removeLayer(stateLayer);
-            stateLayer = null;
-        }
+const US_VIEW_CENTER = L.latLng(39.8283, -98.5795);
+const US_VIEW_ZOOM = 4;
+/** Alaska view excludes the far-western Aleutians so the mainland fills the map. */
+const AK_VIEW_BOUNDS = L.latLngBounds(L.latLng(51.214183, -179.148909), L.latLng(71.365162, -130.001476));
+const ANALYSIS_FLY_SECONDS = 0.9;
+let analysisRunId = 0;
 
-        const data = await fetchWithCacheBusting(`/api/state-boundary/${state}`);
-        
-        if (!data || !data[0] || !data[0].geojson) {
-            throw new Error('Invalid GeoJSON data received');
-        }
-
-        stateLayer = L.geoJSON(data[0].geojson, {
-            style: {
-                color: '#0d6efd',
-                weight: 2,
-                fillOpacity: 0.1
-            }
-        }).addTo(map);
-        
-        // Special handling for Alaska
-        if (state === 'AK') {
-            // Custom bounds for Alaska that exclude far western Aleutian Islands
-            const akBounds = L.latLngBounds(
-                L.latLng(51.214183, -179.148909),
-                L.latLng(71.365162, -130.001476)
-            );
-            map.fitBounds(akBounds, {
-                padding: [50, 50],
-                maxZoom: 5
-            });
-        } else {
-            map.fitBounds(stateLayer.getBounds(), {
-                padding: [50, 50]
-            });
-        }
-        
-        return true;
-    } catch (error) {
-        console.error('Error loading state boundary:', error);
-        console.error('Error details:', {
-            message: error.message,
-            stack: error.stack
-        });
-        return false;
-    }
+/** Center + zoom that fitBounds would use (same projected-midpoint math), for an animated flyTo. */
+function viewForBounds(bounds, paddingPx, maxZoom) {
+    let zoom = map.getBoundsZoom(bounds, false, L.point(paddingPx * 2, paddingPx * 2));
+    if (maxZoom != null) zoom = Math.min(zoom, maxZoom);
+    const sw = map.project(bounds.getSouthWest(), zoom);
+    const ne = map.project(bounds.getNorthEast(), zoom);
+    return { center: map.unproject(sw.add(ne).divideBy(2), zoom), zoom };
 }
 
-// Update updateAnalysis function to properly filter markers
+/**
+ * Fly the camera to a view with pins faded out (so the animation only moves map tiles), then fade
+ * the pins back in at the destination. Resolves when the camera has arrived.
+ */
+function flyToAnalysisView(center, zoom) {
+    const container = map.getContainer();
+    return new Promise((resolve) => {
+        let finished = false;
+        const done = () => {
+            if (finished) return;
+            finished = true;
+            container.classList.remove('map-flying');
+            resolve();
+        };
+        if (map.getZoom() === zoom && map.getCenter().distanceTo(center) < 50) {
+            map.setView(center, zoom, { animate: false });
+            done();
+            return;
+        }
+        container.classList.add('map-flying');
+        map.once('moveend', done);
+        map.flyTo(center, zoom, { duration: ANALYSIS_FLY_SECONDS });
+        // Safety net in case the fly is interrupted (e.g. the user grabs the map mid-flight).
+        setTimeout(done, ANALYSIS_FLY_SECONDS * 1000 + 600);
+    });
+}
+
+function setAnalyzeButtonBusy(busy) {
+    const btn = document.getElementById('analyze');
+    if (!btn) return;
+    btn.disabled = busy;
+    btn.innerHTML = busy
+        ? '<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>Analyzing…'
+        : 'Run Analysis';
+}
+
+/**
+ * Run Analysis. With precomputed results (normal case) there is no blocking overlay: the button
+ * shows a small spinner while the outline and metrics load in parallel (~0.2 s), then the map
+ * flies to the state and the gap pins appear as it arrives. In live OSRM mode, where a run can
+ * take minutes, the progress overlay is still shown.
+ */
 async function updateAnalysis() {
     const state = document.getElementById('state').value;
 
     if (!state || state === 'all') {
-        // console.log('No state selected');
         document.getElementById('location-list').classList.add('d-none');
         return;
     }
 
+    const runId = ++analysisRunId;
+    const minutes = getDriveTimeMinutes();
+    const precomputed = metricsArePrecomputed(minutes);
     let progress = null;
+
     try {
-        const loadingNote = metricsArePrecomputed(getDriveTimeMinutes())
-            ? 'Loading precomputed drive-time results…'
-            : state === 'US'
-              ? 'Running intensive OSRM drive-time calculations for every state — the nationwide run can take several minutes.'
-              : 'Running intensive OSRM drive-time calculations — this can take a minute or two.';
-        progress = showAnalysisLoading(loadingNote);
+        if (precomputed) {
+            setAnalyzeButtonBusy(true);
+        } else {
+            progress = showAnalysisLoading(
+                state === 'US'
+                    ? 'Running intensive OSRM drive-time calculations for every state — the nationwide run can take several minutes.'
+                    : 'Running intensive OSRM drive-time calculations — this can take a minute or two.'
+            );
+        }
 
-        // A fresh analysis invalidates any previously computed gaps until this one completes.
-        gapsComputed = false;
+        // Outline and metrics are independent — fetch both at once.
+        const [boundaryData, metrics] = await Promise.all([
+            fetch(`/api/state-boundary/${encodeURIComponent(state)}`).then((r) => (r.ok ? r.json() : null)),
+            fetch(
+                `/api/metrics?state=${encodeURIComponent(state)}&driveTimeMinutes=${encodeURIComponent(minutes)}`
+            ).then(parseJsonOrThrow)
+        ]);
+        if (runId !== analysisRunId) return; // a newer analysis started meanwhile
 
-        // Show the "Dashboard" button
+        const geojson = boundaryData && boundaryData[0] && boundaryData[0].geojson;
+        if (state !== 'US' && !geojson) {
+            throw new Error('Failed to load state boundary');
+        }
+
         document.getElementById('dashboard-button').classList.remove('d-none');
-        // Show the location toggle buttons
         document.getElementById('location-toggle-container').classList.remove('d-none');
-        // Show the location list container
         document.getElementById('location-list').classList.remove('d-none');
 
-        // Remove US boundary if it exists
+        // Swap the outline.
         if (usBoundaryLayer) {
             map.removeLayer(usBoundaryLayer);
             usBoundaryLayer = null;
         }
-
-        const minutes = getDriveTimeMinutes();
-        let metrics;
-
+        if (stateLayer) {
+            map.removeLayer(stateLayer);
+            stateLayer = null;
+        }
+        let target;
         if (state === 'US') {
-            // Clear any existing state boundary
-            if (stateLayer) {
-                map.removeLayer(stateLayer);
-                stateLayer = null;
-            }
-
-            // Set view to continental US
-            map.setView([39.8283, -98.5795], 4);
-
-            // Add back the US boundary for US view
-            const response = await fetch('/api/state-boundary/US');
-            if (response.ok) {
-                const data = await response.json();
-                usBoundaryLayer = L.geoJSON(data[0].geojson, {
-                    style: {
-                        color: '#0d6efd',
-                        weight: 2,
-                        fillOpacity: 0.05
-                    }
+            if (geojson) {
+                usBoundaryLayer = L.geoJSON(geojson, {
+                    style: { color: '#0d6efd', weight: 2, fillOpacity: 0.05 }
                 }).addTo(map);
             }
-
-            const metricsResponse = await fetch(
-                `/api/metrics?state=US&driveTimeMinutes=${encodeURIComponent(minutes)}`
-            );
-            metrics = await parseJsonOrThrow(metricsResponse);
+            target = { center: US_VIEW_CENTER, zoom: US_VIEW_ZOOM };
         } else {
-            // Load state boundary and wait for result
-            const boundaryLoaded = await loadStateBoundary(state);
-            if (!boundaryLoaded || !stateLayer) {
-                throw new Error('Failed to load state boundary');
-            }
-
-            const response = await fetch(
-                `/api/metrics?state=${encodeURIComponent(state)}&driveTimeMinutes=${encodeURIComponent(minutes)}`
-            );
-            metrics = await parseJsonOrThrow(response);
+            stateLayer = L.geoJSON(geojson, {
+                style: { color: '#0d6efd', weight: 2, fillOpacity: 0.1 }
+            }).addTo(map);
+            target = state === 'AK'
+                ? viewForBounds(AK_VIEW_BOUNDS, 50, 5)
+                : viewForBounds(stateLayer.getBounds(), 50);
         }
 
-        // Classify gaps, then default the view to LINAC Centers + LINAC Gaps only (Walmarts and
-        // Hospitals off, but still available to toggle on). Render everything per the toggles.
+        // Fade pins out, then classify gaps and switch to the default analysis view (LINAC Centers +
+        // LINAC Gaps on; Walmarts and Hospitals off but available) while the camera moves.
+        map.getContainer().classList.add('map-flying');
         classifyWalmartGaps(metrics);
         gapsComputed = true;
         const gapsToggle = document.getElementById('layer-gaps');
@@ -1158,9 +1207,13 @@ async function updateAnalysis() {
         updateLocationList();
 
         if (progress) progress.finish();
+        if (precomputed) setAnalyzeButtonBusy(false);
+        await flyToAnalysisView(target.center, target.zoom);
     } catch (error) {
         console.error('Error updating analysis:', error);
+        map.getContainer().classList.remove('map-flying');
         if (progress) progress.finish();
+        if (runId === analysisRunId) setAnalyzeButtonBusy(false);
     }
 }
 
@@ -1177,7 +1230,7 @@ function updateLocationList() {
         walmartMarkers.forEach(marker => {
             // Bucket by the store's declared state field — matches /api/metrics. Previously used
             // point-in-polygon, which silently disagreed with the dashboard on border / mislabeled rows.
-            const isVisuallyPresent = marker.options.opacity !== 0;
+            const isVisuallyPresent = !!marker._shown;
             let shouldShow = false;
 
             if (selectedState === 'US') {
@@ -1327,13 +1380,14 @@ function createMetricsTable() {
                             </tr>
                         </thead>
                         <tbody id="metrics-table-body">
+                            ${metricsArePrecomputed(minutes) ? '' : `
                             <tr>
                                 <td colspan="7" class="text-center">
                                     <div class="spinner-border text-primary" role="status">
                                         <span class="visually-hidden">Loading...</span>
                                     </div>
                                 </td>
-                            </tr>
+                            </tr>`}
                         </tbody>
                     </table>
                 </div>
@@ -1444,10 +1498,7 @@ function downloadMetricsJSON() {
     document.body.removeChild(link);
 }
 
-function metricsTableLoadingRow(doneStates, totalStates, showLiveWarning = true) {
-    const warning = showLiveWarning
-        ? '<small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>'
-        : '';
+function metricsTableLoadingRow(doneStates, totalStates) {
     return `
             <tr id="metrics-table-loading-banner">
                 <td colspan="7" class="text-center py-2 text-muted bg-light border-bottom">
@@ -1456,7 +1507,7 @@ function metricsTableLoadingRow(doneStates, totalStates, showLiveWarning = true)
                             <div class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></div>
                             <span>Loading state metrics (${doneStates} / ${totalStates})...</span>
                         </div>
-                        ${warning}
+                        <small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>
                     </div>
                 </td>
             </tr>`;
@@ -1535,7 +1586,7 @@ async function populateTableData() {
         // Precomputed snapshot: every state in one fast request. Falls back to the per-state
         // live OSRM loop below if the server has no usable snapshot (409) or the request fails.
         if (metricsArePrecomputed(minutes)) {
-            tableBody.innerHTML = metricsTableLoadingRow(0, states.length, false);
+            // ~0.2 s: no loading row, the table simply appears.
             try {
                 const all = await fetchWithCacheBusting(
                     `/api/metrics/states?driveTimeMinutes=${encodeURIComponent(minutes)}`

@@ -499,3 +499,13 @@ body {
 .dark-mode #loading-overlay {
     background-color: rgba(18, 18, 18, 0.9);
 }
+/* Run Analysis camera move: pins fade out while the map flies, then fade back in on arrival. */
+.leaflet-marker-pane,
+.leaflet-shadow-pane {
+    transition: opacity 0.25s ease-in;
+}
+.map-flying .leaflet-marker-pane,
+.map-flying .leaflet-shadow-pane {
+    opacity: 0;
+    transition: opacity 0.12s ease-out;
+}

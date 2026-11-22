@@ -12,10 +12,10 @@ The GitHub remote for this codebase is [icec-stella/gis](https://github.com/icec
    - Blue markers: Walmart locations (from `src/data/walmart-locations.json`).  
    - Red markers: LINAC centers (from `src/data/linac-locations.json`).  
    - Base map: OpenStreetMap tiles via [Leaflet](https://leafletjs.com/).  
-   - US or state outline: GeoJSON boundaries loaded from [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/) through the server.
+   - US or state outline: GeoJSON boundaries from [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/), saved once (full detail) in `src/data/state-boundaries/` and served by the server.
 
 2. **Run analysis**  
-   After choosing a state (or “United States”), **max drive time (minutes)** for OSRM, and **Run Analysis**, the app zooms the map, draws the boundary, shows relevant controls, and fetches **state-level metrics** from the API (`/api/metrics`).
+   After choosing a state (Run Analysis is disabled until one is selected; there is no whole-US analysis in the UI, nationwide totals are the table's summed row), **max drive time (minutes)** for OSRM, and **Run Analysis**, the app zooms the map, draws the boundary, shows relevant controls, and fetches **state-level metrics** from the API (`/api/metrics`).
 
 3. **Metrics**  
    Gap counts use **OSRM Table driving durations** only (see [OSRM Table service](#osrm-table-service)). For each **state abbreviation** (`state` query) or `US` (aggregated from per-state OSRM runs), the API reports:  
@@ -60,7 +60,8 @@ The app depends on **OpenStreetMap in two separate ways**. Both are implemented 
   with `format=json`, `polygon_geojson=1`, and `countrycodes=us` (and for country-wide, `featuretype=country`). It picks the administrative `boundary` result and returns GeoJSON.
 - **What you see:** The blue US outline on first load and the state outlines after **Run Analysis**.
 - **CSP:** The **browser** does not call Nominatim directly for boundaries; only the Node server does. Client fetches `/api/state-boundary/...` on the **same origin**, so CSP `connect-src` includes `'self'` and also explicitly allows `https://nominatim.openstreetmap.org` (consistent if any client-side code ever called it).
-- **Policy:** Respect the [Nominatim Usage Policy](https://operations.osmfoundation.org/policies/nominatim/) (acceptable use, rate limits, identifying `User-Agent`—the server sends `LINAC-App/1.0`). For production scale, cache boundary GeoJSON server-side instead of querying Nominatim on every state change.
+- **Policy:** Respect the [Nominatim Usage Policy](https://operations.osmfoundation.org/policies/nominatim/) (acceptable use, rate limits, identifying `User-Agent`—the server sends `LINAC-App/1.0`).
+- **Saved outlines (default path):** the Nominatim GeoJSON for the US and all 51 analysis states was saved unsimplified on 2026-11-21 to `src/data/state-boundaries/<CODE>.geojson` (≈15 MB total; ≈5 MB gzipped). The route serves these from disk (gzip via the `compression` middleware, `Cache-Control: public, max-age=86400`) and only queries Nominatim for a code with no saved file.
 
 Together: **tiles = OSM raster**; **outlines = OSM-derived geometry via Nominatim**. Store locations themselves come from local JSON files, not from OSM search.
 
@@ -170,7 +171,7 @@ Constant **`OSRM_BORDER_ISOLATED_STATES = new Set(['AK','HI','PR'])`**. Function
 
 ### Hospitals (second Table matrix, map layer)
 
-Dataset **`src/data/hospital-locations.json`**: eligible hospitals are **`STATUS` OPEN**, **`TYPE`** ∈ { **`GENERAL ACUTE CARE`**, **`CRITICAL ACCESS`** } (HIFLD facility-care categories), with valid **`LATITUDE`** / **`LONGITUDE`**. The previous filter used **`NAICS_CODE`** **622110** ("general medical and surgical"), but that code is too coarse — it also bundles in children's general, military general, women's, and chronic-disease hospitals. The TYPE-based filter is the precise oncology-backstop set. No bed-count threshold is applied. Net eligible: **5,120** hospitals (4,115 general acute + 1,005 critical access; Puerto Rico excluded, after excluding the 94 LINAC-site rows in `src/data/hospital-linac-exclusions.json`; see [`METHODOLOGY.md`](./METHODOLOGY.md) §3.3). They appear in **`/api/map-data`** as **`hospital`** and on the map as **purple tear-drop pins** (inline SVG, `PIN_HOSPITAL_HEX` in `main.js`), matching Walmart/LINAC icon sizing. Systemic-gap Walmarts use **black** pins (`PIN_SYSTEMIC_HEX`).
+Dataset **`src/data/hospital-locations.json`**: eligible hospitals are **`STATUS` OPEN**, **`TYPE`** ∈ { **`GENERAL ACUTE CARE`**, **`CRITICAL ACCESS`** } (HIFLD facility-care categories), with valid **`LATITUDE`** / **`LONGITUDE`**. The previous filter used **`NAICS_CODE`** **622110** ("general medical and surgical"), but that code is too coarse — it also bundles in children's general, military general, women's, and chronic-disease hospitals. The TYPE-based filter is the precise oncology-backstop set. No bed-count threshold is applied. Net eligible: **5,120** hospitals (4,115 general acute + 1,005 critical access; Puerto Rico excluded, after excluding the 94 LINAC-site rows in `src/data/hospital-linac-exclusions.json`; see [`METHODOLOGY.md`](./METHODOLOGY.md) §3.3). They appear in **`/api/map-data`** as **`hospital`** and on the map as **purple tear-drop pins** (inline SVG, `PIN_HOSPITAL_HEX` in `main.js`), matching Walmart/LINAC icon sizing. Systemic-gap Walmarts use **yellow** pins (`PIN_SYSTEMIC_HEX`).
 
 Metrics: **`viableGapWalmarts`** and **`systemicGapWalmarts`** split **LINAC-gap** Walmart locations that have **valid store coordinates**. After the LINAC **`durationsMatrix`** classification (slider-driven `driveTimeThresholdSeconds`), **`getDriveTimes(LINAC-gap stores × hospital destinations)`** runs using a **separate, fixed** **`HOSPITAL_BACKSTOP_THRESHOLD_SECONDS`** = **30 min × 60** — independent of the LINAC slider. Rationale: emergency / inpatient backstop care is only clinically meaningful within a tight time-on-road window, so widening the LINAC search should not also widen what counts as a "reachable hospital." The minute value is returned in each `/api/metrics` response as **`hospitalBackstopMinutes`**, mirrored on the frontend as a constant for table headers that render pre-response. **`hospitalRowsForDriveTimeOsrm`** applies the **identical AK / HI / PR destination isolation** rule on **`h.STATE`**. Rows with **`walmartsOutsideRange`** solely due to **invalid Walmart coordinates** appear **only** in **`walmartsOutsideRange`**; they are **not** included in **`viableGapWalmarts + systemicGapWalmarts`** (that sum equals LINAC-gap count among coord-valid stores in the market state).
 
@@ -186,7 +187,7 @@ LINAC/
 │   ├── index.html         # Shell UI: state, radius, buttons, map, modals
 │   ├── css/styles.css     # Layout and styling
 │   ├── js/main.js         # Leaflet map, markers, analysis UX, metrics table
-│   └── images/markers/    # Pin sprites (blue Walmart, red viable gap); LINAC (green), hospital (purple) and systemic-gap (black) pins are inline SVG in main.js
+│   └── images/markers/    # Pin sprites (blue Walmart, red viable gap); LINAC (green), hospital (purple) and systemic-gap (yellow) pins are inline SVG in main.js
 ├── src/data/
 │   ├── walmart-locations.json   # Walmart records (state, address, lat/lng)
 │   ├── linac-locations.json     # LINAC records (name, Cities, States, lat/lng, counts)
@@ -231,7 +232,7 @@ LINAC/
 | GET | `/api/metrics` | Query: **`state`**, **`driveTimeMinutes`** (or legacy **`radius`**) — controls **LINAC** reachability only. Adds **`viableGapWalmarts`** / **`systemicGapWalmarts`** using OSRM to **OPEN hospitals with `TYPE` ∈ {GENERAL ACUTE CARE, CRITICAL ACCESS}**, evaluated at a **fixed 30-min** ceiling (returned as **`hospitalBackstopMinutes`**), regardless of the LINAC slider. **`systemicGapWalmartPins`**: **`{ latitude, longitude, name, … }[]`** aligned with **`systemicGapWalmarts`** for a single **`state`**; for **`state=US`**, **`[]`** (no merged pins). Used on the map for **Systemic gap (OSRM)** markers. |
 | GET | `/api/metrics/states` | Query: **`driveTimeMinutes`**. All states' metrics (counts, no pins) in one response from the precomputed snapshot; **409** when no usable snapshot. |
 | GET | `/api/metrics-source` | Whether metrics are served from the snapshot or live OSRM. |
-| GET | `/api/state-boundary/:state` | Returns `[{ geojson }]` from Nominatim for `US` or `"StateName, United States"`. |
+| GET | `/api/state-boundary/:state` | Returns `[{ geojson }]` from `src/data/state-boundaries/<CODE>.geojson`; falls back to Nominatim for `US` or `"StateName, United States"` when no file exists. |
 
 Static assets (HTML, JS, CSS, images) are served from `public/`.
 
@@ -243,7 +244,7 @@ Static assets (HTML, JS, CSS, images) are served from `public/`.
 
 1. **`initializeMap`** – Creates the Leaflet map, OSM layer, legend, fetches `/api/state-boundary/US`, draws the US outline, then **`loadInitialMarkers`**.  
 2. **`loadInitialMarkers`** – `GET /api/map-data?initial=true` with cache-busting; clears marker arrays; adds Walmart markers inside the US GeoJSON bounds; LINAC (**green**) and general acute & critical access hospital (**purple**, same pin shape as WAL/LINAC) with US bounding-box validation; marker clicks **pan/zoom** the map.  
-3. **`populateStateDropdown`** – Loads states, prepends “United States” (`US`), default-selects `US`. Markers load from **`initializeMap`** (not from the dropdown handler).  
+3. **`populateStateDropdown`** – Loads states behind a disabled “Select a state” placeholder (nothing selected; Run Analysis disabled until a state is chosen). Markers load from **`initializeMap`** (not from the dropdown handler).  
 4. **`initializeEventListeners`** – Drive-time slider, Run Analysis, toggles, dashboard, table view, modals.
 
 ### Run Analysis (`updateAnalysis`)

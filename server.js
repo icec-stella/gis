@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const NodeCache = require('node-cache');
 const rateLimit = require('express-rate-limit');
+const compression = require('compression');
 
 // Minimal startup logging
 console.log('\n=== LINAC Analysis Server ===');
@@ -19,6 +20,8 @@ const PORT = process.env.PORT || 5025;
 
 // Middleware
 app.use(cors());
+// gzip responses (lossless) — state outlines are full-detail GeoJSON, up to a few MB each.
+app.use(compression());
 app.use(express.json());
 
 // Rate limiting to prevent abuse
@@ -968,9 +971,26 @@ app.get('/api/hospital-inventory', (req, res) => {
 const STATE_BOUNDARY_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
 const stateBoundaryCache = new NodeCache({ stdTTL: STATE_BOUNDARY_TTL_SEC, useClones: false });
 
+/**
+ * Frozen outlines: full-detail Nominatim GeoJSON saved once (2026-11-21) under
+ * src/data/state-boundaries/<CODE>.geojson, unsimplified. Served from disk; a code with no file
+ * falls through to the live Nominatim lookup below.
+ */
+
 app.get('/api/state-boundary/:state', async (req, res) => {
     const state = req.params.state;
     const cacheKey = String(state || '').toUpperCase();
+
+    if (/^[A-Z]{2}$/.test(cacheKey)) {
+        const savedGeojson = loadDataFromFile(`./src/data/state-boundaries/${cacheKey}.geojson`, { optional: true });
+        if (savedGeojson && !Array.isArray(savedGeojson) && savedGeojson.type) {
+            // Outlines never change, so let the browser keep them (overrides the global no-store).
+            res.set('Cache-Control', 'public, max-age=86400');
+            res.removeHeader('Expires');
+            res.removeHeader('Pragma');
+            return res.json([{ geojson: savedGeojson }]);
+        }
+    }
 
     const cachedGeojson = cacheKey ? stateBoundaryCache.get(cacheKey) : undefined;
     if (cachedGeojson !== undefined) {
