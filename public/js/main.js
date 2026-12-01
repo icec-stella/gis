@@ -53,36 +53,155 @@ function getDriveTimeMinutes() {
     return Number.isFinite(v) ? v : 60;
 }
 
+const INFO_ICON =
+    '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.75" fill="none" stroke="currentColor" stroke-width="1.5"/>' +
+    '<rect x="7.25" y="7" width="1.5" height="4.5" rx=".75" fill="currentColor"/><circle cx="8" cy="4.9" r=".95" fill="currentColor"/></svg>';
+
+/** Small (i) button; its definition shows in the shared tooltip on hover or keyboard focus. */
+function infoTip(label, text) {
+    return `<button type="button" class="info-tip" data-tip="${escapePopupText(text)}" aria-label="${escapePopupText(`${label}: ${text}`)}">${INFO_ICON}</button>`;
+}
+
+/** Plain-language definitions shared by the state summary cards and the Compare states table. */
+function metricDefinitions(minutes, hospMin, scope) {
+    return {
+        gaps: `Walmarts with no LINAC (radiation therapy) center within a ${minutes}-minute drive, using OSRM road routing. LINACs in bordering states count, except for Alaska and Hawaii, which use in-state LINACs only.`,
+        viable: `Walmarts with no LINAC within a ${minutes}-minute drive, but a general acute or critical access hospital within ${hospMin} minutes: a possible host site for a new LINAC.`,
+        systemic: `Walmarts with no LINAC within a ${minutes}-minute drive and no general acute or critical access hospital within ${hospMin} minutes either.`,
+        walmarts: `All Walmart locations ${scope}.`,
+        centers: `Radiation therapy centers ${scope} that have at least one LINAC.`,
+        linacs: `LINAC machines ${scope}, counted across all centers. One center can have several.`
+    };
+}
+
 /** Shared dashboard modal grid (LINAC gaps + viable/systemic splits + inventory). */
 function formatDashboardCardsHTML(metrics, minutes) {
     const m = metrics || {};
     const hospMin = Number.isFinite(m.hospitalBackstopMinutes) ? m.hospitalBackstopMinutes : HOSPITAL_BACKSTOP_MINUTES;
-    return `
-        <div class="metric-card">
-            <div class="metric-value">${m.walmartsOutsideRange || 0}</div>
-            <div class="metric-label">No LINAC within ${minutes} min (OSRM)</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-value">${m.viableGapWalmarts || 0}</div>
-            <div class="metric-label">Viable gap — no LINAC, general acute or critical access hospital ≤ ${hospMin} min (OSRM)</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-value">${m.systemicGapWalmarts || 0}</div>
-            <div class="metric-label">Systemic gap — no LINAC, no general acute or critical access hospital within ${hospMin} min</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-value">${m.totalWalmarts || 0}</div>
-            <div class="metric-label">Total Walmarts in State</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-value">${m.cityCentersWithinRange || 0}</div>
-            <div class="metric-label">LINAC Centers in State</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-value">${m.linacsWithinRange || 0}</div>
-            <div class="metric-label">Total LINACs in State</div>
-        </div>
-    `;
+    const scope = document.getElementById('state')?.value === 'US' ? 'nationwide' : 'in state';
+    const defs = metricDefinitions(minutes, hospMin, scope);
+    const stat = (label, value, note, tip, kind) => `
+        <div class="stat">
+            <div class="stat-label">${kind ? `<span class="swatch swatch--${kind}"></span>` : ''}${label}${infoTip(label, tip)}</div>
+            <div class="stat-value">${(value || 0).toLocaleString()}</div>
+            <div class="stat-note">${note}</div>
+        </div>`;
+    return [
+        stat('LINAC gaps', m.walmartsOutsideRange, `No LINAC within ${minutes} min`, defs.gaps),
+        stat('Viable gaps', m.viableGapWalmarts, `Hospital within ${hospMin} min`, defs.viable, 'viable'),
+        stat('Systemic gaps', m.systemicGapWalmarts, `No hospital within ${hospMin} min`, defs.systemic, 'systemic'),
+        stat('Walmarts', m.totalWalmarts, `Total ${scope}`, defs.walmarts, 'walmart'),
+        stat('LINAC centers', m.cityCentersWithinRange, `Total ${scope}`, defs.centers, 'linac'),
+        stat('LINACs', m.linacsWithinRange, `Machines ${scope}`, defs.linacs)
+    ].join('');
+}
+
+/** One floating tooltip for every [data-tip] element; positioned in the viewport so dialogs never clip it. */
+function initTooltips() {
+    const tip = document.createElement('div');
+    tip.className = 'tooltip-bubble';
+    tip.setAttribute('role', 'tooltip');
+    tip.hidden = true;
+    document.body.appendChild(tip);
+    let current = null;
+
+    const show = (el) => {
+        current = el;
+        tip.textContent = el.dataset.tip;
+        tip.style.left = '0px';
+        tip.style.top = '0px';
+        tip.hidden = false;
+        const r = el.getBoundingClientRect();
+        const t = tip.getBoundingClientRect();
+        const left = Math.max(8, Math.min(r.left + r.width / 2 - t.width / 2, window.innerWidth - t.width - 8));
+        let top = r.bottom + 8;
+        if (top + t.height > window.innerHeight - 8) top = r.top - t.height - 8;
+        tip.style.left = `${left}px`;
+        tip.style.top = `${top}px`;
+    };
+    const hide = () => {
+        current = null;
+        tip.hidden = true;
+    };
+
+    document.addEventListener('mouseover', (e) => {
+        const el = e.target.closest('[data-tip]');
+        if (el && el !== current) show(el);
+        else if (!el && current && current !== document.activeElement) hide();
+    });
+    document.addEventListener('focusin', (e) => {
+        const el = e.target.closest('[data-tip]');
+        if (el) show(el);
+        else hide();
+    });
+    document.addEventListener('focusout', hide);
+    document.addEventListener('scroll', hide, true);
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') hide();
+    });
+}
+
+const DIALOG_LOADING_HTML = `
+    <div class="dialog-loading">
+        <div class="spinner-border" role="status"><span class="visually-hidden">Loading…</span></div>
+    </div>`;
+
+function dialogErrorHTML(message) {
+    return `<div class="dialog-error" role="alert">${escapePopupText(message)}</div>`;
+}
+
+/** Label for the summary button and dialog title, e.g. "Texas summary" / "U.S. summary". */
+function summaryLabel(state) {
+    if (state === 'US') return 'U.S. summary';
+    return state && stateNames[state] ? `${stateNames[state]} summary` : 'State summary';
+}
+
+/** "About this map": opens on a viewer's first visit, and anytime from the sidebar link. */
+const ABOUT_SEEN_KEY = 'linac-about-seen';
+let aboutReturnFocus = null;
+
+function openAbout() {
+    aboutReturnFocus = document.activeElement;
+    document.getElementById('about-overlay').classList.remove('d-none');
+    document.getElementById('about-dialog').classList.remove('d-none');
+    document.querySelector('#about-dialog .dialog-body').scrollTop = 0;
+    document.getElementById('about-done').focus();
+    try {
+        localStorage.setItem(ABOUT_SEEN_KEY, '1');
+    } catch (e) {
+        // Storage unavailable (private mode, blocked site data): the dialog just shows again next visit.
+    }
+}
+
+function closeAbout() {
+    document.getElementById('about-overlay').classList.add('d-none');
+    document.getElementById('about-dialog').classList.add('d-none');
+    if (aboutReturnFocus && aboutReturnFocus.focus) aboutReturnFocus.focus();
+    aboutReturnFocus = null;
+}
+
+function aboutIsOpen() {
+    return !document.getElementById('about-dialog').classList.contains('d-none');
+}
+
+function initAbout() {
+    document.getElementById('about-button').addEventListener('click', openAbout);
+    document.getElementById('close-about').addEventListener('click', closeAbout);
+    document.getElementById('about-done').addEventListener('click', closeAbout);
+    document.getElementById('about-overlay').addEventListener('click', closeAbout);
+
+    let seen = false;
+    try {
+        seen = localStorage.getItem(ABOUT_SEEN_KEY) === '1';
+    } catch (e) {
+        seen = false;
+    }
+    if (!seen) openAbout();
+}
+
+function closeDialog() {
+    document.getElementById('modal-overlay').classList.add('d-none');
+    document.getElementById('dashboard-modal').classList.add('d-none');
 }
 
 /** Pan/zoom to a point when a location is selected from the map or list (no drive-time circle). */
@@ -120,10 +239,23 @@ const Z_INDEX_WALMART = 2000;
 const Z_INDEX_LINAC = 1000;
 const Z_INDEX_HOSPITAL = 0;
 
-/** Darker pin fills for contrast on the basemap (legend uses the same colors). */
-const PIN_LINAC_HEX = '#1A7A42';
-const PIN_HOSPITAL_HEX = '#B57EDC';
-const PIN_SYSTEMIC_HEX = '#FFC107';
+/** Read a design token from styles.css (:root), with a fallback if the stylesheet hasn't applied. */
+function cssVar(name, fallback) {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return v || fallback;
+}
+
+/** SVG pin fills come from the --pin-* tokens in styles.css so the UI swatches always match. */
+const PIN_LINAC_HEX = cssVar('--pin-linac', '#1A7A42');
+const PIN_HOSPITAL_HEX = cssVar('--pin-hospital', '#B57EDC');
+const PIN_SYSTEMIC_HEX = cssVar('--pin-systemic', '#1F1F1F');
+const PIN_STROKE_HEX = cssVar('--pin-stroke', '#2B2B2B');
+
+/** Style for the US / state outline polygons. */
+function boundaryStyle(fillOpacity) {
+    const color = cssVar('--map-outline', '#475569');
+    return { color, weight: 2, opacity: 0.9, fillColor: color, fillOpacity };
+}
 
 const MARKER_PIN_PATH =
     'M12.5 0C5.596 0 0 5.596 0 12.5c0 1.79.464 3.472 1.276 4.926L12.5 41l11.224-23.574A12.45 12.45 0 0 0 25 12.5C25 5.596 19.404 0 12.5 0z';
@@ -131,7 +263,7 @@ const MARKER_PIN_PATH =
 function pinIconDataUrl(fillHex) {
     const svg =
         `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="20" viewBox="0 0 25 41">` +
-        `<path fill="${fillHex}" stroke="#2B2B2B" stroke-width="1" d="${MARKER_PIN_PATH}"/>` +
+        `<path fill="${fillHex}" stroke="${PIN_STROKE_HEX}" stroke-width="1" d="${MARKER_PIN_PATH}"/>` +
         `<circle cx="12.5" cy="12.5" r="4.75" fill="#FFFFFF"/></svg>`;
     return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
@@ -154,6 +286,7 @@ function escapePopupText(s) {
     return String(s ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
 }
 
@@ -226,22 +359,69 @@ function classifyWalmartGaps(metrics) {
         : HOSPITAL_BACKSTOP_MINUTES;
 }
 
+/**
+ * Shared popup layout for every marker type. Text fields are escaped here; `kind` picks the
+ * swatch color (walmart | viable | systemic | linac | hospital).
+ */
+function popupHTML({ kind, kicker, title, meta = [], note = '' }) {
+    const metaLines = meta.filter(Boolean).map(escapePopupText).join('<br>');
+    return `
+        <div class="popup">
+            <div class="popup-kicker"><span class="swatch swatch--${kind}"></span>${escapePopupText(kicker)}</div>
+            <div class="popup-title">${escapePopupText(title)}</div>
+            ${metaLines ? `<div class="popup-meta">${metaLines}</div>` : ''}
+            ${note ? `<div class="popup-note">${escapePopupText(note)}</div>` : ''}
+        </div>`;
+}
+
+function walmartAddressLines(w) {
+    return [
+        w.street_address ? String(w.street_address) : '',
+        [w.city, w.state].filter(Boolean).join(', ')
+    ];
+}
+
 /** Popup HTML for a Walmart marker depending on how it is currently being shown. */
 function walmartPopupHTML(marker, mode) {
     const w = marker.walmartData || {};
-    const addr = [
-        w.street_address ? String(w.street_address) : '',
-        [w.city, w.state].filter(Boolean).join(', ')
-    ].filter(Boolean).map(escapePopupText).join('<br>');
-    const name = escapePopupText(w.name || 'Walmart');
-    const tail = `${name}${addr ? `<br>${addr}` : ''}`;
+    const base = { title: w.name || 'Walmart', meta: walmartAddressLines(w) };
     if (mode === 'systemic') {
-        return `<strong>Walmart — Systemic gap</strong> (OSRM)<br>No LINAC within ${escapePopupText(gapContextMinutes)} min and no general acute or critical access hospital within ${escapePopupText(gapContextHospMin)} min.<br>${tail}`;
+        return popupHTML({
+            ...base,
+            kind: 'systemic',
+            kicker: 'Systemic gap · Walmart',
+            note: `No LINAC within ${gapContextMinutes} min and no general acute or critical access hospital within ${gapContextHospMin} min (OSRM).`
+        });
     }
     if (mode === 'gap') {
-        return `<strong>Walmart — LINAC gap</strong> (OSRM)<br>No LINAC within ${escapePopupText(gapContextMinutes)} min.<br>${tail}`;
+        return popupHTML({
+            ...base,
+            kind: 'viable',
+            kicker: 'Viable gap · Walmart',
+            note: `No LINAC within ${gapContextMinutes} min, but a general acute or critical access hospital within ${gapContextHospMin} min (OSRM).`
+        });
     }
-    return `<strong>Walmart</strong><br>${tail}`;
+    return popupHTML({ ...base, kind: 'walmart', kicker: 'Walmart' });
+}
+
+function linacPopupHTML(linac) {
+    const units = Number(linac['Number of LINACs']);
+    return popupHTML({
+        kind: 'linac',
+        kicker: 'LINAC center',
+        title: linac['LINAC Name'] || 'LINAC center',
+        meta: [Number.isFinite(units) && units > 0 ? `${units} LINAC${units === 1 ? '' : 's'}` : '']
+    });
+}
+
+function hospitalPopupHTML(hospital) {
+    return popupHTML({
+        kind: 'hospital',
+        kicker: 'Hospital',
+        title: hospital.NAME || 'Hospital',
+        meta: [[hospital.CITY, hospital.STATE].filter(Boolean).join(', ')],
+        note: 'General acute or critical access hospital'
+    });
 }
 
 /**
@@ -439,11 +619,7 @@ async function initializeMap() {
         }
         const data = await response.json();
         usBoundaryLayer = L.geoJSON(data[0].geojson, {
-            style: {
-                color: '#0d6efd',
-                weight: 2,
-                fillOpacity: 0.05
-            }
+            style: boundaryStyle(0.04)
         }).addTo(map);
 
         // Only load markers after boundary is loaded
@@ -559,12 +735,7 @@ async function loadInitialMarkers() {
                 // instead of doing client-side point-in-polygon (which disagreed on border / mislabeled rows).
                 marker.walmartData = location;
 
-                marker.bindPopup(`
-                    <strong>Walmart</strong><br>
-                    ${location.name}<br>
-                    ${location.street_address}<br>
-                    ${location.city}, ${location.state}
-                `);
+                marker.bindPopup(walmartPopupHTML(marker, 'walmart'));
 
                 walmartMarkers.push(marker);
             }
@@ -608,10 +779,7 @@ async function loadInitialMarkers() {
                 // Store the original LINAC data with the marker for side nav access
                 marker.linacData = location;
                 
-                marker.bindPopup(`
-                    <strong>LINAC Center</strong><br>
-                    ${location['LINAC Name']}
-                `);
+                marker.bindPopup(linacPopupHTML(location));
                 
                 // Add click event handler for LINAC markers
                 marker.on('click', function() {
@@ -642,11 +810,7 @@ async function loadInitialMarkers() {
                     zIndexOffset: Z_INDEX_HOSPITAL
                 });
                 marker.hospitalData = hospital;
-                marker.bindPopup(`
-                    <strong>General acute or critical access hospital</strong><br>
-                    ${hospital.NAME}<br>
-                    ${hospital.CITY}, ${hospital.STATE}
-                `);
+                marker.bindPopup(hospitalPopupHTML(hospital));
                 marker.on('click', function () {
                     flyMapTo(latLng, 12);
                 });
@@ -726,6 +890,29 @@ function initializeEventListeners() {
         }
     });
 
+    // "How to read the map" sits at the bottom of the sidebar; when opened, scroll so its content is visible.
+    const explainer = document.getElementById('gap-explainer');
+    if (explainer) {
+        explainer.addEventListener('toggle', () => {
+            if (!explainer.open) return;
+            const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            explainer.closest('.sidebar-section').scrollIntoView({
+                behavior: reduceMotion ? 'auto' : 'smooth',
+                block: 'nearest'
+            });
+        });
+    }
+
+    // Compare states stays open while the sidebar is usable: when the slider is released, rebuild the
+    // table (header, tooltips and numbers) for the new drive time. Only with precomputed results; a live
+    // OSRM rebuild takes many minutes, so in that mode the table keeps the drive time shown in its title.
+    driveTimeSlider.addEventListener('change', () => {
+        const dialogOpen = !document.getElementById('dashboard-modal').classList.contains('d-none');
+        if (dialogOpen && document.getElementById('metrics-table-body') && metricsArePrecomputed(getDriveTimeMinutes())) {
+            createMetricsTable();
+        }
+    });
+
     // Map layer toggles — pure show/hide, no recompute.
     ['layer-walmarts', 'layer-hospitals', 'layer-linac', 'layer-gaps'].forEach((id) => {
         const el = document.getElementById(id);
@@ -757,39 +944,22 @@ function initializeEventListeners() {
         // Reset the modal content back to the dashboard view
         const modalContent = document.getElementById('dashboard-modal');
         modalContent.innerHTML = `
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h5 class="modal-title" id="dashboard-title">Dashboard</h5>
-                    <button type="button" class="btn-close" id="close-modal"></button>
-                </div>
-                <div class="modal-body">
-                    <div id="modal-dashboard-metrics" class="dashboard-grid"></div>
-                </div>
+            <div class="dialog-header">
+                <h2 class="dialog-title" id="dashboard-title">State summary</h2>
+                <button type="button" class="btn-close" id="close-modal" aria-label="Close"></button>
+            </div>
+            <div class="dialog-body">
+                <div id="modal-dashboard-metrics" class="dashboard-grid"></div>
             </div>
         `;
-
-        // Reattach close button listener
-        document.getElementById('close-modal').addEventListener('click', () => {
-            document.getElementById('modal-overlay').classList.add('d-none');
-            document.getElementById('dashboard-modal').classList.add('d-none');
-        });
+        document.getElementById('close-modal').addEventListener('click', closeDialog);
 
         const dashboardTitle = document.getElementById('dashboard-title');
         // Update title with selected state
-        if (selectedState && selectedState !== 'all') {
-            dashboardTitle.textContent = `Dashboard - ${stateNames[selectedState] || selectedState}`;
-        } else {
-            dashboardTitle.textContent = 'Dashboard';
-        }
+        dashboardTitle.textContent = summaryLabel(selectedState);
 
         // Show loading state in modal
-        document.getElementById('modal-dashboard-metrics').innerHTML = `
-            <div class="text-center">
-                <div class="spinner-border text-primary" role="status">
-                    <span class="visually-hidden">Loading...</span>
-                </div>
-            </div>
-        `;
+        document.getElementById('modal-dashboard-metrics').innerHTML = DIALOG_LOADING_HTML;
         
         // Show the modal
         document.getElementById('modal-overlay').classList.remove('d-none');
@@ -808,27 +978,18 @@ function initializeEventListeners() {
             );
         } catch (error) {
             console.error('Error fetching metrics:', error);
-            const safe = String(error.message || error).replace(/</g, '&lt;');
-            document.getElementById('modal-dashboard-metrics').innerHTML = `
-                <div class="alert alert-danger m-3" role="alert">${safe}</div>
-            `;
-            document.getElementById('modal-dashboard-metrics').innerHTML = `
-                <div class="alert alert-danger">
-                    Error loading metrics. Please try again later.
-                </div>
-            `;
+            document.getElementById('modal-dashboard-metrics').innerHTML = dialogErrorHTML(
+                `Couldn't load metrics: ${error.message || error}`
+            );
         }
     });
 
-    document.getElementById('close-modal').addEventListener('click', () => {
-        document.getElementById('modal-overlay').classList.add('d-none');
-        document.getElementById('dashboard-modal').classList.add('d-none');
-    });
-
-    // Close modal when clicking overlay
-    document.getElementById('modal-overlay').addEventListener('click', () => {
-        document.getElementById('modal-overlay').classList.add('d-none');
-        document.getElementById('dashboard-modal').classList.add('d-none');
+    document.getElementById('close-modal').addEventListener('click', closeDialog);
+    document.getElementById('modal-overlay').addEventListener('click', closeDialog);
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        if (aboutIsOpen()) closeAbout();
+        else if (!document.getElementById('dashboard-modal').classList.contains('d-none')) closeDialog();
     });
 
     // Add table view button listener
@@ -927,8 +1088,7 @@ async function updateDashboardMetrics() {
         console.error('Error updating metrics:', error);
         const mEl = document.getElementById('modal-dashboard-metrics');
         if (mEl) {
-            const safe = String(error.message || error).replace(/</g, '&lt;');
-            mEl.innerHTML = `<div class="alert alert-danger m-3" role="alert">${safe}</div>`;
+            mEl.innerHTML = dialogErrorHTML(String(error.message || error));
         }
     }
 }
@@ -954,7 +1114,7 @@ function showLoading() {
     const overlay = document.createElement('div');
     overlay.id = 'loading-overlay';
     overlay.innerHTML = `
-        <div class="spinner-border text-primary" role="status">
+        <div class="spinner-border" role="status">
             <span class="visually-hidden">Loading...</span>
         </div>
     `;
@@ -975,12 +1135,12 @@ function showAnalysisLoading(note) {
     const overlay = document.createElement('div');
     overlay.id = 'loading-overlay';
     overlay.innerHTML = `
-        <div class="analysis-loading text-center">
-            <div id="analysis-progress-label" class="analysis-progress-label mb-2">0%</div>
-            <div class="progress mb-3" role="progressbar" aria-label="Analysis progress">
-                <div id="analysis-progress-bar" class="progress-bar progress-bar-striped progress-bar-animated" style="width: 0%"></div>
+        <div class="analysis-loading">
+            <div id="analysis-progress-label" class="analysis-progress-label">0%</div>
+            <div class="progress" role="progressbar" aria-label="Analysis progress">
+                <div id="analysis-progress-bar" class="progress-bar" style="width: 0%"></div>
             </div>
-            <div class="analysis-loading-note text-muted small">${message}</div>
+            <div class="analysis-loading-note">${message}</div>
         </div>
     `;
     document.body.appendChild(overlay);
@@ -1040,6 +1200,12 @@ async function populateStateDropdown() {
         defaultOption.textContent = 'Select a state';
         defaultOption.disabled = true;
         stateSelect.insertBefore(defaultOption, stateSelect.firstChild);
+
+        // Nationwide view: every state's gaps at once (served from the precomputed snapshot).
+        const usOption = document.createElement('option');
+        usOption.value = 'US';
+        usOption.textContent = stateNames.US;
+        stateSelect.appendChild(usOption);
         
         // Add all states with full names
         states.forEach(stateCode => {
@@ -1120,7 +1286,7 @@ async function updateAnalysis() {
     const state = document.getElementById('state').value;
 
     if (!state || state === 'all') {
-        document.getElementById('location-list').classList.add('d-none');
+        document.getElementById('locations-section').classList.add('d-none');
         return;
     }
 
@@ -1154,9 +1320,10 @@ async function updateAnalysis() {
             throw new Error('Failed to load state boundary');
         }
 
-        document.getElementById('dashboard-button').classList.remove('d-none');
-        document.getElementById('location-toggle-container').classList.remove('d-none');
-        document.getElementById('location-list').classList.remove('d-none');
+        const summaryButton = document.getElementById('dashboard-button');
+        summaryButton.textContent = summaryLabel(state);
+        summaryButton.classList.remove('d-none');
+        document.getElementById('locations-section').classList.remove('d-none');
 
         // Swap the outline.
         if (usBoundaryLayer) {
@@ -1171,13 +1338,13 @@ async function updateAnalysis() {
         if (state === 'US') {
             if (geojson) {
                 usBoundaryLayer = L.geoJSON(geojson, {
-                    style: { color: '#0d6efd', weight: 2, fillOpacity: 0.05 }
+                    style: boundaryStyle(0.04)
                 }).addTo(map);
             }
             target = { center: US_VIEW_CENTER, zoom: US_VIEW_ZOOM };
         } else {
             stateLayer = L.geoJSON(geojson, {
-                style: { color: '#0d6efd', weight: 2, fillOpacity: 0.1 }
+                style: boundaryStyle(0.08)
             }).addTo(map);
             target = state === 'AK'
                 ? viewForBounds(AK_VIEW_BOUNDS, 50, 5)
@@ -1217,104 +1384,59 @@ async function updateAnalysis() {
     }
 }
 
-// Update the location list function to only show visible Walmart markers
+/** Sidebar list row for a marker; separate from popup markup so each can be styled on its own. */
+function locationItemHTML(marker) {
+    if (marker.linacData) {
+        const l = marker.linacData;
+        const units = Number(l['Number of LINACs']);
+        const meta = Number.isFinite(units) && units > 0 ? `${units} LINAC${units === 1 ? '' : 's'}` : '';
+        return `
+            <div class="loc-title"><span class="swatch swatch--linac"></span>${escapePopupText(l['LINAC Name'] || 'LINAC center')}</div>
+            ${meta ? `<div class="loc-meta">${meta}</div>` : ''}`;
+    }
+    const w = marker.walmartData || {};
+    const kind = marker._popupMode === 'systemic' ? 'systemic' : marker._popupMode === 'gap' ? 'viable' : 'walmart';
+    const gapLabel = kind === 'systemic' ? 'Systemic gap · ' : kind === 'viable' ? 'Viable gap · ' : '';
+    const place = walmartAddressLines(w).filter(Boolean).map(escapePopupText).join(', ');
+    return `
+        <div class="loc-title"><span class="swatch swatch--${kind}"></span>${escapePopupText(w.name || 'Walmart')}</div>
+        <div class="loc-meta">${gapLabel}${place}</div>`;
+}
+
+/** Sidebar location list: LINAC centers in the state, or the Walmarts currently visible on the map. */
 function updateLocationList() {
     const listContainer = document.getElementById('location-list');
     const showWalmart = document.getElementById('walmart-toggle').checked;
     const selectedState = document.getElementById('state').value;
 
-    listContainer.innerHTML = '';
-    let locationsFound = 0;
-    
-    if (showWalmart) {
-        walmartMarkers.forEach(marker => {
-            // Bucket by the store's declared state field — matches /api/metrics. Previously used
-            // point-in-polygon, which silently disagreed with the dashboard on border / mislabeled rows.
-            const isVisuallyPresent = !!marker._shown;
-            let shouldShow = false;
-
-            if (selectedState === 'US') {
-                shouldShow = isVisuallyPresent;
-            } else {
-                shouldShow = marker.walmartData && marker.walmartData.state === selectedState && isVisuallyPresent;
-            }
-            
-            if (shouldShow) {
-                const location = marker.getLatLng();
-                const popup = marker.getPopup();
-                const content = popup.getContent();
-                
-                const div = document.createElement('div');
-                div.className = 'location-item';
-                
-                // For LINACs, create custom content that includes the Number of LINACs field
-                if (marker.linacData) {
-                    div.innerHTML = `
-                        <strong>LINAC Center</strong><br>
-                        ${marker.linacData['LINAC Name']}<br>
-                        Number of LINACs: ${marker.linacData['Number of LINACs']}
-                    `;
-                } else {
-                    div.innerHTML = content;
-                }
-                
-                div.addEventListener('click', () => {
-                    flyMapTo(location, 12);
-                    marker.openPopup();
-                });
-                
-                listContainer.appendChild(div);
-                locationsFound++;
-            }
-        });
-    } else {
-        linacMarkers.forEach(marker => {
-            // Bucket by the center's States field — matches /api/metrics inventory counts.
-            // Previously used point-in-polygon, which disagreed for mislabeled / border rows.
-            let shouldShow = false;
-
-            if (selectedState === 'US') {
-                shouldShow = true;
-            } else {
-                shouldShow = marker.linacData && marker.linacData.States === selectedState;
-            }
-            
-            if (shouldShow) {
-                const location = marker.getLatLng();
-                const popup = marker.getPopup();
-                const content = popup.getContent();
-                
-                const div = document.createElement('div');
-                div.className = 'location-item';
-                
-                // For LINACs, create custom content that includes the Number of LINACs field
-                if (marker.linacData) {
-                    div.innerHTML = `
-                        <strong>LINAC Center</strong><br>
-                        ${marker.linacData['LINAC Name']}<br>
-                        Number of LINACs: ${marker.linacData['Number of LINACs']}
-                    `;
-                } else {
-                    div.innerHTML = content;
-                }
-                
-                div.addEventListener('click', () => {
-                    flyMapTo(location, 12);
-                    marker.openPopup();
-                });
-                
-                listContainer.appendChild(div);
-                locationsFound++;
-            }
-        });
+    // With the Walmarts layer off, only gap Walmarts are on the map (and so in this list).
+    const ls = getLayerState();
+    const walmartTabLabel = document.querySelector('label[for="walmart-toggle"]');
+    if (walmartTabLabel) {
+        walmartTabLabel.textContent = ls.gaps && !ls.walmarts ? 'Walmarts (gaps)' : 'Walmarts';
     }
 
-    if (locationsFound === 0) {
-        const emptyMessage = document.createElement('div');
-        emptyMessage.className = 'location-item text-center text-muted';
-        emptyMessage.innerHTML = 'None Found';
-        listContainer.appendChild(emptyMessage);
-    }
+    // Bucket by each row's declared state field (matches /api/metrics) rather than point-in-polygon,
+    // which disagreed with the dashboard on border / mislabeled rows.
+    const markers = showWalmart
+        ? walmartMarkers.filter((m) => m._shown && (selectedState === 'US' || (m.walmartData && m.walmartData.state === selectedState)))
+        : linacMarkers.filter((m) => selectedState === 'US' || (m.linacData && m.linacData.States === selectedState));
+
+    const fragment = document.createDocumentFragment();
+    markers.forEach((marker) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'loc-item';
+        item.innerHTML = locationItemHTML(marker);
+        item.addEventListener('click', () => {
+            flyMapTo(marker.getLatLng(), 12);
+            marker.openPopup();
+        });
+        fragment.appendChild(item);
+    });
+
+    listContainer.innerHTML = markers.length ? '' : '<div class="loc-empty">None found</div>';
+    listContainer.appendChild(fragment);
 }
 
 // Initialize the application
@@ -1322,10 +1444,12 @@ async function initializeApp() {
     // The loading overlay is already visible from the HTML
     await initializeMap();
     initializeEventListeners();
+    initTooltips();
+    initAbout();
     
     // Ensure dashboard button and location toggle are hidden on initial load
     document.getElementById('dashboard-button').classList.add('d-none');
-    document.getElementById('location-toggle-container').classList.add('d-none');
+    document.getElementById('locations-section').classList.add('d-none');
     
     await Promise.all([populateStateDropdown(), loadMetricsSource()]);
 
@@ -1341,65 +1465,42 @@ document.addEventListener('DOMContentLoaded', initializeApp);
 // Update createMetricsTable function
 function createMetricsTable() {
     const minutes = getDriveTimeMinutes();
+    const defs = metricDefinitions(minutes, HOSPITAL_BACKSTOP_MINUTES, 'in the state');
     const modalContent = document.getElementById('dashboard-modal');
     modalContent.innerHTML = `
-        <div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title">Metrics Table</h5>
-                <div>
-                    <button type="button" class="btn btn-sm btn-primary me-2" id="download-csv">
-                        <i class="fas fa-download"></i> CSV
-                    </button>
-                    <button type="button" class="btn btn-sm btn-primary me-2" id="download-json">
-                        <i class="fas fa-download"></i> JSON
-                    </button>
-                    <button type="button" class="btn-close" id="close-modal"></button>
-                </div>
-            </div>
-            <div class="modal-body" style="max-height: 80vh; overflow-y: auto;">
-                <div class="metrics-table-container">
-                    <table class="metrics-table">
-                        <thead class="metrics-table-header">
-                            <tr>
-                                <th>State</th>
-                                <th class="text-end">
-                                    <div>No LINAC within ${minutes} min (OSRM)</div>
-                                    <div class="small text-muted fw-normal mt-1 lh-sm">Incl. bordering states. Cross-border excludes AK &amp; HI LINACs; those rows use in-state LINACs only. Puerto Rico is outside the study scope.</div>
-                                </th>
-                                <th class="text-end">
-                                    <div>Viable gap</div>
-                                    <div class="small text-muted fw-normal mt-1 lh-sm">LINAC gap with general acute or critical access hospital within ${HOSPITAL_BACKSTOP_MINUTES} min.</div>
-                                </th>
-                                <th class="text-end">
-                                    <div>Systemic gap</div>
-                                    <div class="small text-muted fw-normal mt-1 lh-sm">LINAC gap, no general acute or critical access hospital within ${HOSPITAL_BACKSTOP_MINUTES} min.</div>
-                                </th>
-                                <th class="text-end">Total<br>Walmarts</th>
-                                <th class="text-end">LINAC<br>Centers</th>
-                                <th class="text-end">Total<br>LINACs</th>
-                            </tr>
-                        </thead>
-                        <tbody id="metrics-table-body">
-                            ${metricsArePrecomputed(minutes) ? '' : `
-                            <tr>
-                                <td colspan="7" class="text-center">
-                                    <div class="spinner-border text-primary" role="status">
-                                        <span class="visually-hidden">Loading...</span>
-                                    </div>
-                                </td>
-                            </tr>`}
-                        </tbody>
-                    </table>
-                </div>
+        <div class="dialog-header">
+            <h2 class="dialog-title" id="dashboard-title">Compare states <span class="dialog-subtitle">· ${minutes}-min drive</span></h2>
+            <div class="dialog-actions">
+                <button type="button" class="button button--secondary button--sm" id="download-csv">Download CSV</button>
+                <button type="button" class="button button--secondary button--sm" id="download-json">Download JSON</button>
+                <button type="button" class="btn-close" id="close-modal" aria-label="Close"></button>
             </div>
         </div>
+        <div class="dialog-body dialog-body--flush">
+            <table class="metrics-table">
+                <thead>
+                    <tr>
+                        <th>State</th>
+                        <th class="text-end">LINAC gaps${infoTip('LINAC gaps', defs.gaps)}</th>
+                        <th class="text-end"><span class="swatch swatch--viable"></span> Viable gaps${infoTip('Viable gaps', defs.viable)}</th>
+                        <th class="text-end"><span class="swatch swatch--systemic"></span> Systemic gaps${infoTip('Systemic gaps', defs.systemic)}</th>
+                        <th class="text-end">Walmarts${infoTip('Walmarts', defs.walmarts)}</th>
+                        <th class="text-end">LINAC centers${infoTip('LINAC centers', defs.centers)}</th>
+                        <th class="text-end">LINACs${infoTip('LINACs', defs.linacs)}</th>
+                    </tr>
+                </thead>
+                <tbody id="metrics-table-body">
+                    ${metricsArePrecomputed(minutes) ? '' : `
+                    <tr>
+                        <td colspan="7" class="table-status">
+                            <div class="spinner-border" role="status"><span class="visually-hidden">Loading…</span></div>
+                        </td>
+                    </tr>`}
+                </tbody>
+            </table>
+        </div>
     `;
-
-    // Reattach close button listener
-    document.getElementById('close-modal').addEventListener('click', () => {
-        document.getElementById('modal-overlay').classList.add('d-none');
-        document.getElementById('dashboard-modal').classList.add('d-none');
-    });
+    document.getElementById('close-modal').addEventListener('click', closeDialog);
 
     // Add download button listeners
     document.getElementById('download-csv').addEventListener('click', downloadMetricsCSV);
@@ -1501,14 +1602,12 @@ function downloadMetricsJSON() {
 function metricsTableLoadingRow(doneStates, totalStates) {
     return `
             <tr id="metrics-table-loading-banner">
-                <td colspan="7" class="text-center py-2 text-muted bg-light border-bottom">
-                    <div class="d-flex flex-column justify-content-center align-items-center gap-1 py-2">
-                        <div class="d-flex justify-content-center align-items-center gap-2 flex-wrap">
-                            <div class="spinner-border spinner-border-sm text-primary" role="status" aria-hidden="true"></div>
-                            <span>Loading state metrics (${doneStates} / ${totalStates})...</span>
-                        </div>
-                        <small class="text-muted fst-italic">Heads up: this can take 10–15 minutes to finish — it runs roughly 11 million OSRM drive-time calculations across every state.</small>
+                <td colspan="7" class="table-status">
+                    <div class="d-flex justify-content-center align-items-center gap-2">
+                        <div class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></div>
+                        <span>Loading state metrics <span class="num">(${doneStates} / ${totalStates})</span>…</span>
                     </div>
+                    <div class="small mt-1">This can take 10–15 minutes: it runs roughly 11 million OSRM drive-time calculations across every state.</div>
                 </td>
             </tr>`;
 }
@@ -1538,17 +1637,16 @@ function sumMetricsTotals(metricsList) {
 
 function renderMetricsRow(st, metrics, isStrong) {
     const m = metrics;
-    const a = isStrong ? '<strong>' : '';
-    const z = isStrong ? '</strong>' : '';
+    const n = (v) => `<td class="text-end">${(v || 0).toLocaleString()}</td>`;
     return `
         <tr${isStrong ? ' class="us-total-row"' : ''}>
-            <td>${a}${st}${z}</td>
-            <td class="text-end">${a}${(m.walmartsOutsideRange || 0).toLocaleString()}${z}</td>
-            <td class="text-end">${a}${(m.viableGapWalmarts || 0).toLocaleString()}${z}</td>
-            <td class="text-end">${a}${(m.systemicGapWalmarts || 0).toLocaleString()}${z}</td>
-            <td class="text-end">${a}${(m.totalWalmarts || 0).toLocaleString()}${z}</td>
-            <td class="text-end">${a}${(m.cityCentersWithinRange || 0).toLocaleString()}${z}</td>
-            <td class="text-end">${a}${(m.linacsWithinRange || 0).toLocaleString()}${z}</td>
+            <td>${st}</td>
+            ${n(m.walmartsOutsideRange)}
+            ${n(m.viableGapWalmarts)}
+            ${n(m.systemicGapWalmarts)}
+            ${n(m.totalWalmarts)}
+            ${n(m.cityCentersWithinRange)}
+            ${n(m.linacsWithinRange)}
         </tr>
     `;
 }
@@ -1648,8 +1746,8 @@ async function populateTableData() {
         console.error('Error loading table metrics:', error);
         tableBody.innerHTML = `
             <tr>
-                <td colspan="7" class="text-center text-danger">
-                    Error loading metrics: ${error.message}
+                <td colspan="7" class="table-status table-status--error">
+                    Couldn't load metrics: ${escapePopupText(error.message)}
                 </td>
             </tr>
         `;
@@ -1719,13 +1817,12 @@ function legendSwatchHtml(color, label) {
 }
 
 function legendRow(color, label, count) {
-    const countLine = (count != null)
-        ? `<br><span class="legend-count text-muted">Total Count: ${count.toLocaleString()}</span>`
-        : '';
+    const countCell = count != null ? `<span class="legend-count">${count.toLocaleString()}</span>` : '';
     return `
-            <div>
+            <div class="legend-row">
                 ${legendSwatchHtml(color, label)}
-                <span>${label}${countLine}</span>
+                <span class="legend-label">${label}</span>
+                ${countCell}
             </div>`;
 }
 
@@ -1752,19 +1849,19 @@ function getLegendHTML() {
         rows.push(legendRow('blue', 'Walmarts', walmartCount));
     }
     if (ls.gaps && gapViableCount > 0) {
-        rows.push(legendRow('red', 'Viable LINAC Gaps (Walmarts)', viableCount));
+        rows.push(legendRow('red', 'Viable gaps (Walmarts)', viableCount));
     }
     if (ls.gaps && gapSystemicCount > 0) {
-        rows.push(legendRow('systemic', 'Systemic LINAC Gaps (Walmarts)', systemicCount));
+        rows.push(legendRow('systemic', 'Systemic gaps (Walmarts)', systemicCount));
     }
     if (ls.linac) {
-        rows.push(legendRow('green', 'LINAC Centers', linacCount));
+        rows.push(legendRow('green', 'LINAC centers', linacCount));
     }
     if (ls.hospitals) {
-        rows.push(legendRow('hospital', 'Hospitals (General Acute &amp; Critical Access)', hospitalCount));
+        rows.push(legendRow('hospital', 'Hospitals', hospitalCount));
     }
 
-    return rows.join('') || '<div class="text-muted small">No Layers Selected</div>';
+    return rows.join('') || '<div class="legend-empty">No layers selected</div>';
 }
 
 // Function to update legend

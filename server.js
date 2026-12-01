@@ -47,8 +47,8 @@ app.use((req, res, next) => {
     "default-src 'self'",
     "img-src 'self' data: https://*.tile.openstreetmap.org https://tile.openstreetmap.org",
     "script-src 'self' https://cdn.jsdelivr.net https://unpkg.com",
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com",
-    "font-src 'self' https://cdn.jsdelivr.net https://unpkg.com",
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com",
+    "font-src 'self' https://cdn.jsdelivr.net https://unpkg.com https://fonts.gstatic.com",
     "connect-src 'self' https://nominatim.openstreetmap.org https://cdn.jsdelivr.net https://unpkg.com",
     `frame-ancestors ${allowedIframeDomains}`
   ];
